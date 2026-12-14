@@ -208,7 +208,9 @@ func preferredBody(root gmailPart, maxBodyBytes int) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	if strings.TrimSpace(strings.Join(plain, "\n")) != "" {
+	if strings.TrimFunc(strings.Join(plain, "\n"), func(r rune) bool {
+		return unicode.IsSpace(r) || mailPadding(r)
+	}) != "" {
 		return strings.Join(plain, "\n\n"), plainTruncated, nil
 	}
 	return strings.Join(rich, "\n\n"), richTruncated, nil

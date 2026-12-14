@@ -76,3 +76,13 @@ func TestMailBodyEmptyPlainPartDoesNotHideHTML(t *testing.T) {
 		t.Fatalf("body=%q error=%v", body, err)
 	}
 }
+
+func TestMailBodyFallsBackToHTMLForInvisiblePlainPart(t *testing.T) {
+	plain, rich := gmailPart{MimeType: "text/plain"}, gmailPart{MimeType: "text/html"}
+	plain.Body.Data = base64.RawURLEncoding.EncodeToString([]byte("\ufeff \u200b\n\u200c"))
+	rich.Body.Data = base64.RawURLEncoding.EncodeToString([]byte("<p>Reply today</p>"))
+	body, truncated, err := preferredBody(gmailPart{MimeType: "multipart/alternative", Parts: []gmailPart{plain, rich}}, 32000)
+	if err != nil || pollMailBody(body, truncated) != "Reply today" {
+		t.Fatalf("body=%q err=%v", pollMailBody(body, truncated), err)
+	}
+}

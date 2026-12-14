@@ -29,10 +29,17 @@ func pollMailBody(body string, truncated bool) string {
 	return body
 }
 
+func mailPadding(r rune) bool {
+	switch r {
+	case '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\u00ad':
+		return true
+	}
+	return false
+}
+
 func pollTextBody(body string, truncated bool) string {
 	body = strings.Map(func(r rune) rune {
-		switch r {
-		case '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\u00ad':
+		if mailPadding(r) {
 			return -1
 		}
 		return r
