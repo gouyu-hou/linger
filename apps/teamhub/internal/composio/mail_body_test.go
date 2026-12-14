@@ -1,7 +1,9 @@
 package composio
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -84,5 +86,33 @@ func TestMailBodyFallsBackToHTMLForInvisiblePlainPart(t *testing.T) {
 	body, truncated, err := preferredBody(gmailPart{MimeType: "multipart/alternative", Parts: []gmailPart{plain, rich}}, 32000)
 	if err != nil || pollMailBody(body, truncated) != "Reply today" {
 		t.Fatalf("body=%q err=%v", pollMailBody(body, truncated), err)
+	}
+}
+
+func TestGmailPollOversizedPlainPartUsesOnlyVisibleHTML(t *testing.T) {
+	for _, tc := range []struct{ html, want string }{
+		{"<p>&#8204;&nbsp;</p>", oversizedMailBody},
+		{"<p>&#8204;Reply today</p>", "Reply today\n[Body truncated]"},
+	} {
+		client := mailImportClient(t, func(request proxyRequest) any {
+			switch request.Endpoint {
+			case "/gmail/v1/users/me/history":
+				return json.RawMessage(`{"historyId":"2","history":[{"messagesAdded":[{"message":{"id":"m"}}]}]}`)
+			case "/gmail/v1/users/me/messages/m":
+				plain, rich := gmailPart{MimeType: "text/plain"}, gmailPart{MimeType: "text/html"}
+				plain.Body.AttachmentID = "body"
+				rich.Body.Data = base64.RawURLEncoding.EncodeToString([]byte(tc.html))
+				return gmailMessage{ID: "m", Payload: gmailPart{MimeType: "multipart/alternative", Parts: []gmailPart{plain, rich}}}
+			case "/gmail/v1/users/me/messages/m/attachments/body":
+				return map[string]string{"data": strings.Repeat("A", defaultMaxThreadBytes+defaultMaxBodyBytes+1<<20)}
+			default:
+				t.Errorf("unexpected request: %s", request.Endpoint)
+				return nil
+			}
+		})
+		page, err := client.ListGmailNewMessagesPage(context.Background(), "account", "1", "")
+		if err != nil || len(page.Messages) != 1 || page.Messages[0].Snippet != tc.want {
+			t.Errorf("HTML %q: messages=%+v err=%v, want snippet %q", tc.html, page.Messages, err, tc.want)
+		}
 	}
 }

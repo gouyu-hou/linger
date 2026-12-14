@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
 )
 
 const pollMailBodyRunes = 8000
@@ -35,6 +36,12 @@ func mailPadding(r rune) bool {
 		return true
 	}
 	return false
+}
+
+func hasVisibleMailText(body string) bool {
+	return strings.TrimFunc(body, func(r rune) bool {
+		return unicode.IsSpace(r) || mailPadding(r)
+	}) != ""
 }
 
 func pollTextBody(body string, truncated bool) string {
