@@ -769,7 +769,9 @@ export class ContextExecutor<TRuntimeSettings> {
         this.#idleSuspendFailure = null;
         this.#automaticActivationFailure = null;
         logger.log("info", "activation.completed", { reason });
-        this.notifyWorkAvailable();
+        if (!((this.#state?.nextClaimDelayMs?.() ?? 0) > 0)) {
+          this.notifyWorkAvailable();
+        }
         this.scheduleIdleTimer();
       } catch (error) {
         this.#automaticActivationFailure = { error };
@@ -1800,6 +1802,7 @@ export class ContextExecutor<TRuntimeSettings> {
     const features = this.features;
     const wakeLocalModel =
       this.#preparation === null &&
+      (state.nextClaimDelayMs?.() ?? 0) <= 0 &&
       (explicitWakeLocalModel || state.hasPendingWork());
     const previousSession =
       mode === "resume" ? await requirePersistedSession(state) : undefined;
@@ -2516,8 +2519,10 @@ export class ContextExecutor<TRuntimeSettings> {
         this.#steerReadAgain = false;
         await state.refreshWorkState!();
         this.#takeUpMessageSteers();
-        // A queued Run the read found still needs the loop.
-        if (state.hasQueuedRuns()) this.#execution?.notifyWorkAvailable();
+        // A claimable queued Run the read found still needs the loop.
+        if (state.hasQueuedRuns() && !((state.nextClaimDelayMs?.() ?? 0) > 0)) {
+          this.#execution?.notifyWorkAvailable();
+        }
       } while (this.#steerReadAgain && !this.#stopped);
     })()
       .catch((error: unknown) => {
