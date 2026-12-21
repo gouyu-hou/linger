@@ -61,7 +61,9 @@ func headerListContains(value, target string) bool {
 
 func TestCORSAllowsArtifactRangePreflightAndExposesRangeMetadata(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	a := &App{}
+	a := &App{cfg: config.ForTest(func(c *config.Config) {
+		c.CORSAllowedOrigins = []string{"http://10.0.0.5:31037"}
+	})}
 	engine := gin.New()
 	engine.Use(a.cors())
 	engine.GET("/v0/artifacts/:artifactID/content", func(c *gin.Context) {
@@ -127,7 +129,7 @@ func TestCORSDoesNotAllowUnconfiguredOrigin(t *testing.T) {
 	}
 }
 
-func TestCORSAllowsPrivateNetworkOriginsOnAnyPort(t *testing.T) {
+func TestCORSDoesNotAllowUnconfiguredPrivateNetworkOrigins(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	a := &App{}
 	engine := gin.New()
@@ -140,11 +142,33 @@ func TestCORSAllowsPrivateNetworkOriginsOnAnyPort(t *testing.T) {
 		response := httptest.NewRecorder()
 		engine.ServeHTTP(response, request)
 
-		if response.Header().Get("Access-Control-Allow-Origin") != origin {
-			t.Fatalf("origin %q was not allowed", origin)
+		if response.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Fatalf("origin %q unexpectedly received CORS permission", origin)
 		}
-		if response.Header().Get("Access-Control-Allow-Credentials") != "true" {
-			t.Fatalf("origin %q did not allow credentials", origin)
+		if response.Header().Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatalf("origin %q unexpectedly received credential permission", origin)
 		}
+	}
+}
+
+func TestCORSAllowsConfiguredPrivateNetworkOrigin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	a := &App{cfg: config.ForTest(func(c *config.Config) {
+		c.CORSAllowedOrigins = []string{"http://localhost:5173"}
+	})}
+	engine := gin.New()
+	engine.Use(a.cors())
+	engine.GET("/v0/session", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	request := httptest.NewRequest(http.MethodGet, "/v0/session", nil)
+	request.Header.Set("Origin", "http://localhost:5173")
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, request)
+
+	if response.Header().Get("Access-Control-Allow-Origin") != "http://localhost:5173" {
+		t.Fatal("configured private origin did not receive CORS permission")
+	}
+	if response.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatal("configured private origin did not receive credential permission")
 	}
 }

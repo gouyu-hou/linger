@@ -1,9 +1,7 @@
 package app
 
 import (
-	"net"
 	"net/http"
-	"net/url"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -25,8 +23,7 @@ func (a *App) cors() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		_, explicitlyAllowed := allowed[canonicalOrigins[0]]
-		if !explicitlyAllowed && !isPrivateNetworkOrigin(canonicalOrigins[0]) {
+		if _, explicitlyAllowed := allowed[canonicalOrigins[0]]; !explicitlyAllowed {
 			c.Next()
 			return
 		}
@@ -49,17 +46,4 @@ func (a *App) cors() gin.HandlerFunc {
 		}
 		c.Next()
 	}
-}
-
-func isPrivateNetworkOrigin(origin string) bool {
-	parsed, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	hostname := parsed.Hostname()
-	if hostname == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(hostname)
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
 }
