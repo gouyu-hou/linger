@@ -1335,7 +1335,8 @@ describe("knowledge output budget", () => {
 
   it("sizes the budget by the model's context window", () => {
     expect(knowledgeOutputBudget(undefined)).toBe(14_400);
-    expect(knowledgeOutputBudget(8_192)).toBe(1_474);
+    expect(knowledgeOutputBudget(0)).toBe(14_400);
+    expect(knowledgeOutputBudget(8_192)).toBe(4_800);
     expect(knowledgeOutputBudget(64_896)).toBe(11_681);
     expect(knowledgeOutputBudget(1_000_000)).toBe(30_000);
   });
@@ -1354,10 +1355,12 @@ describe("knowledge output budget", () => {
       Number(new RegExp(`\\b${name} = (\\d+)`).exec(source)?.[1]);
     const percent = constant("toolOutputWindowPercent");
     const unknown = constant("toolOutputTokens");
+    const min = constant("minToolOutputTokens");
     const max = constant("maxToolOutputTokens");
     // The Daemon's limit admits limit×4/3 characters; Memory keeps 90%.
     const charsFor = (tokens: number) => Math.floor((tokens * 4 * 0.9) / 3);
     expect(knowledgeOutputBudget(undefined)).toBe(charsFor(unknown));
+    expect(knowledgeOutputBudget(4_096)).toBe(charsFor(min));
     expect(knowledgeOutputBudget(64_896)).toBe(
       charsFor((64_896 * percent) / 100),
     );
@@ -1495,6 +1498,45 @@ describe("knowledge output budget", () => {
     }
   });
 
+  it("reads a long-titled source in bounded pages on a small model", async () => {
+    const { root } = await fixture();
+    const markdown = `## ${"H".repeat(24)}\n\n${"Zircon receipt ".repeat(60)}`;
+    storeDocumentSource(root, {
+      ...meetingDocument,
+      title: "T".repeat(169),
+      markdown,
+    });
+    const result = await queryPersonalKnowledge(
+      root,
+      request("Zircon receipt"),
+    );
+    const [chunk] = chunkSource(markdown);
+    const outputBudgetChars = knowledgeOutputBudget(4_096);
+    let offset = 0;
+    let text = "";
+    let reads = 0;
+    for (;;) {
+      const page = await readPersonalKnowledgeEvidence(
+        root,
+        {
+          ...identity,
+          evidence_id: result.items[0]!.evidenceId,
+          section_requests: [{ section_id: chunk!.id, offset }],
+        },
+        { outputBudgetChars },
+      );
+      reads++;
+      expect(chars(page)).toBeLessThanOrEqual(outputBudgetChars);
+      const section = page.sections[0]!;
+      text += section.content;
+      if (!section.truncated) break;
+      expect(section.nextOffset).toBeGreaterThan(offset);
+      offset = section.nextOffset!;
+    }
+    expect(text).toBe(chunk!.content);
+    expect(reads).toBe(1);
+  });
+
   it("reports complete final pages even when section headings alone exceed the budget", async () => {
     const { root } = await fixture();
     const markdown = Array.from(
@@ -1513,7 +1555,7 @@ describe("knowledge output budget", () => {
       section_id: id,
       offset: content.length - 4,
     }));
-    const outputBudgetChars = knowledgeOutputBudget(8_192);
+    const outputBudgetChars = 1_474;
     const read = (requests: typeof tails) =>
       readPersonalKnowledgeEvidence(
         root,

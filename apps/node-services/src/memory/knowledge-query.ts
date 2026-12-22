@@ -57,8 +57,8 @@ const MAX_ENTRY_SECTIONS = 4;
 const MAX_PAGE = 10;
 const ROOM_SOURCE_URI =
   /^teamhub:\/\/rooms\/([A-Za-z0-9_-]{1,128})\/messages$/u;
-// The Daemon limits one tool result to 15% of the model's context window, at
-// most 25,000 tokens, and to 12,000 tokens when the window is unknown; a
+// The Daemon limits one tool result to 15% of the model's window, between
+// 4,000 and 25,000 tokens, and to 12,000 tokens when the window is unknown; a
 // Runtime cuts the middle out of a longer result or saves it to a file.
 // Codex counts four bytes per token, so the limit admits limit×4/3 characters
 // of three-byte text such as CJK, and the Daemon gives Claude's Bash output as
@@ -66,6 +66,7 @@ const ROOM_SOURCE_URI =
 // of JSON, at most three bytes each, so it fits both Runtimes; it keeps 90% of
 // that, since the CLI's labels add about 2%.
 const WINDOW_OUTPUT_SHARE = 0.15;
+const MIN_TOOL_OUTPUT_TOKENS = 4_000;
 const MAX_TOOL_OUTPUT_TOKENS = 25_000;
 const UNKNOWN_WINDOW_TOOL_OUTPUT_TOKENS = 12_000;
 const CLI_LABEL_ROOM = 0.9;
@@ -85,9 +86,12 @@ export function knowledgeOutputBudget(
   contextWindow: number | undefined,
 ): number {
   const toolOutputTokens =
-    contextWindow === undefined
+    contextWindow === undefined || contextWindow <= 0
       ? UNKNOWN_WINDOW_TOOL_OUTPUT_TOKENS
-      : Math.min(contextWindow * WINDOW_OUTPUT_SHARE, MAX_TOOL_OUTPUT_TOKENS);
+      : Math.min(
+          Math.max(contextWindow * WINDOW_OUTPUT_SHARE, MIN_TOOL_OUTPUT_TOKENS),
+          MAX_TOOL_OUTPUT_TOKENS,
+        );
   // limit×4/3 characters, multiplied before dividing so round limits stay
   // exact.
   return Math.floor((toolOutputTokens * 4 * CLI_LABEL_ROOM) / 3);
