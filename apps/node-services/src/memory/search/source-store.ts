@@ -2,7 +2,9 @@ import { assertDirectoryLock, withDirectoryLock } from "../filesystem-lock.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, type Dirent } from "node:fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   collectionSessionPath,
   pocketNoteSessionPath,
@@ -1006,8 +1008,25 @@ async function atomicWrite(target: string, content: string): Promise<void> {
   try {
     assertDirectoryLock();
     await fs.writeFile(temporary, content, { flag: "wx", mode: 0o600 });
-    assertDirectoryLock();
-    await fs.rename(temporary, target);
+    // Windows can briefly deny replacement while another process has the
+    // current file open. Keep the published version intact throughout.
+    for (let attempt = 0; ; attempt++) {
+      assertDirectoryLock();
+      try {
+        await fs.rename(temporary, target);
+        break;
+      } catch (error) {
+        if (
+          attempt >= 5 ||
+          os.platform() !== "win32" ||
+          !(error instanceof Error) ||
+          !("code" in error) ||
+          !["EPERM", "EACCES", "EBUSY"].includes(String(error.code))
+        )
+          throw error;
+        await delay(10 * 2 ** attempt);
+      }
+    }
   } finally {
     await fs.unlink(temporary).catch((error: unknown) => {
       if (!isMissing(error)) throw error;

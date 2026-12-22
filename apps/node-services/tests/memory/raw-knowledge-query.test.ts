@@ -1015,6 +1015,66 @@ describe("Raw Chunk search with PG Raw BM25 fallback", () => {
     expect(await readRawSource(f.workspace, before!)).toContain("37.5");
   });
 
+  it.each([
+    ["win32", "EPERM", true],
+    ["win32", "ENOSPC", false],
+    ["linux", "EPERM", false],
+  ] as const)(
+    "handles %s manifest replacement with %s",
+    async (platform, code, retry) => {
+      const f = await fixture();
+      const collection = structuredClone(f.collection);
+      collection.rooms[0]!.messages[0]!.body = "Cobalt revision";
+      const rename = fs.rename;
+      let attempts = 0;
+      vi.spyOn(os, "platform").mockReturnValue(platform);
+      vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        if (path.basename(String(to)) === "manifest.json" && ++attempts === 1) {
+          throw Object.assign(new Error("rename failed"), { code });
+        }
+        await rename(from, to);
+      });
+
+      const update = storeSessionSource(f.root, collection);
+      if (retry) {
+        await update;
+        expect(attempts).toBe(2);
+        const [source] = await listRawSources(f.workspace, identity);
+        expect(await readRawSource(f.workspace, source!)).toContain(
+          "Cobalt revision",
+        );
+      } else {
+        await expect(update).rejects.toMatchObject({ code });
+        expect(attempts).toBe(1);
+      }
+      const files = await fs.readdir(rawDirectory(f.workspace));
+      expect(files.some((name) => name.endsWith(".tmp"))).toBe(false);
+    },
+  );
+
+  it("leaves the old source readable when a Windows manifest stays busy", async () => {
+    const f = await fixture();
+    const [before] = await listRawSources(f.workspace, identity);
+    const collection = structuredClone(f.collection);
+    collection.rooms[0]!.messages[0]!.body = "Cobalt revision";
+    const rename = fs.rename;
+    let attempts = 0;
+    vi.spyOn(os, "platform").mockReturnValue("win32");
+    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (path.basename(String(to)) === "manifest.json") {
+        attempts++;
+        throw Object.assign(new Error("still busy"), { code: "EBUSY" });
+      }
+      await rename(from, to);
+    });
+    await expect(storeSessionSource(f.root, collection)).rejects.toMatchObject({
+      code: "EBUSY",
+    });
+    expect(attempts).toBe(6);
+    expect(await listRawSources(f.workspace, identity)).toEqual([before]);
+    expect(await readRawSource(f.workspace, before!)).toContain("37.5");
+  });
+
   it("serializes concurrent source replacements so cleanup cannot remove the current snapshot", async () => {
     const f = await fixture();
     await Promise.all(
