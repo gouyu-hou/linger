@@ -48,6 +48,8 @@ type OperationSpec struct {
 	SupportsBackgroundWait bool
 	// SupportsPrestartRuntimeStages enables queued retry and compaction observations.
 	SupportsPrestartRuntimeStages bool
+	// SupportsActivityProgress enables structured progress metadata on activity events.
+	SupportsActivityProgress bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
 	TeamHubCLIBin        string
@@ -70,12 +72,18 @@ type OperationSpec struct {
 	MCPRelays            json.RawMessage
 	MCPReady             func(context.Context) error
 	TrustedLocalMCPTools []string
+	// ColdCachePreviousContext applies only to a fresh retry requested by this Daemon.
+	ColdCachePreviousContext bool
+	// OnSessionStarted observes native turn starts and successful results, including
+	// session IDs assigned by the runtime. It may be called more than once.
+	OnSessionStarted func(sessionID string)
 	// LocalEvidence describes the target of a local browser or desktop
 	// call for the permission review.
 	LocalEvidence func(ctx context.Context, tool, input string) *permission.Evidence
 	// LocalAllowed reports whether a local browser or desktop call runs
 	// without review.
-	LocalAllowed func(tool, input string) bool
+	LocalAllowed    func(tool, input string) bool
+	WaitingForHuman func() bool
 	// ResolveComputerTarget resolves the macOS application target for a
 	// computer tool call before permission review.
 	ResolveComputerTarget func(ctx context.Context, tool, input string) *permission.Desktop
@@ -194,6 +202,44 @@ func (e Executor) SyncPiCompactionSettings(spec OperationSpec) {
 	syncOverride()
 }
 
+// PiSessionHasHistory reports whether the Pi session for spec already has
+// persisted conversation history on disk. Resolution and I/O errors fail closed
+// (true) so speculative cold-Room warm-ups stay conservative.
+func (e Executor) PiSessionHasHistory(spec OperationSpec) bool {
+	if spec.Provider != "pi" {
+		return false
+	}
+	env := cloneEnvironment(spec.Environment)
+	if env == nil {
+		env = make(map[string]string, 1)
+	}
+	hasRoot := false
+	for k, v := range env {
+		if strings.EqualFold(k, "LINGER_PI_SESSION_ROOT") && strings.TrimSpace(v) != "" {
+			hasRoot = true
+			break
+		}
+	}
+	if !hasRoot {
+		homePath, err := localworkspace.RuntimeHomePath(e.RuntimeHomeRoot, localworkspace.RuntimeHomeIdentity{
+			TenantID: spec.TenantID, OwnerActorID: spec.OwnerActorID, AgentID: spec.AgentID,
+			ScopeID: spec.ScopeID, ProviderType: spec.Provider,
+		})
+		if err != nil {
+			return true
+		}
+		env["LINGER_PI_SESSION_ROOT"] = filepath.Join(homePath, "sessions")
+	}
+	return native.PiSessionHasHistory(
+		native.Profile{Env: env},
+		native.RunSpec{
+			Dir:             spec.WorkingDirectory,
+			ResumeID:        spec.ResumeSessionID,
+			AssignSessionID: spec.CreateProviderSessionID,
+		},
+	)
+}
+
 type Result struct {
 	Diagnostics native.RuntimeFailureDiagnostics
 	FailureCode string
@@ -250,6 +296,7 @@ func (e Executor) PrepareProvider(ctx context.Context, spec OperationSpec) (Resu
 	spec.TrustedLocalMCPTools = nil
 	spec.LocalEvidence = nil
 	spec.LocalAllowed = nil
+	spec.WaitingForHuman = nil
 	spec.ResolveComputerTarget = nil
 	spec.RegisterToolReviewer = nil
 	execution, err := e.Start(ctx, spec, func(context.Context, protocol.Event) error { return nil })
@@ -490,6 +537,14 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			return nil, err
 		}
 		environment["LINGER_PI_SESSION_ROOT"] = filepath.Join(runtimeHome.Path, "sessions")
+		for k := range environment {
+			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) {
+				delete(environment, k)
+			}
+		}
+		if (spec.OperationKind == "run.start" || spec.OperationKind == operationProviderPrepareKind) && spec.SupportsActivityProgress && native.IsPolyStrataLocalEngine(spec.LocalEngine) {
+			environment[native.PiPrefillProgressEnvKey] = "1"
+		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
 		antigravityHome, antigravityErr := localworkspace.PrepareAntigravityRuntimeHome(ctx, e.RuntimeHomeRoot, environment, localworkspace.RuntimeHomeIdentity{
@@ -595,6 +650,9 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		executionCtx, cancelExecution := context.WithCancel(ctx)
 		defer cancelExecution()
 		finish := func(result Result) {
+			if result.Status == "completed" && spec.OnSessionStarted != nil {
+				spec.OnSessionStarted(result.SessionID)
+			}
 			logger.Info("runtime.readiness", append([]any{"kind", spec.OperationKind}, readiness.LogAttrs()...)...)
 			if result.Error != "" {
 				logger.Error("runtime.operation.failed", "error", result.Error)
@@ -674,6 +732,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		}
 		runSpec := native.RunSpec{
 			HumanInteraction:      questions,
+			WaitingForHuman:       spec.WaitingForHuman,
 			PermissionReviewer:    reviewer,
 			StopHook:              stopHook,
 			CodexPermissionHook:   codexHook,
@@ -711,7 +770,9 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			exportCtx, cancelExport := context.WithTimeout(executionCtx, previousContextExportTimeout)
 			relPath, exported := exportPreviousContext(exportCtx, e.RuntimeHomeRoot, spec)
 			cancelExport()
-			if exported {
+			if spec.ColdCachePreviousContext {
+				prompt = injectColdCachePreviousContextHint(prompt, relPath)
+			} else if exported {
 				prompt = injectPreviousContextHint(prompt, relPath)
 			}
 		}
@@ -762,6 +823,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			canYield:                      spec.OperationKind == "run.start",
 			supportsBackgroundWait:        spec.SupportsBackgroundWait,
 			supportsPrestartRuntimeStages: spec.SupportsPrestartRuntimeStages,
+			supportsActivityProgress:      spec.SupportsActivityProgress,
 			requireRunStarted:             nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)
@@ -789,6 +851,13 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		emitProjected := func(events []any) {
 			for _, projected := range events {
 				event := projected.(map[string]any)
+				if event["type"] == "activity.started" && event["kind"] == "response" && event["title"] == "prefilling_context" && executionCtx.Err() != nil {
+					if id, _ := event["activity_id"].(string); id != "" && projection.phases["prefilling_context"] == id {
+						delete(projection.phases, "prefilling_context")
+						projection.cancelPendingPrefill()
+						continue
+					}
+				}
 				if err := emitEvent(ctx, event); err != nil {
 					// Projection releases a finished activity before its ledger append.
 					if event["type"] == "activity.finished" {
@@ -817,7 +886,9 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			}
 			deadline = next
 			if next.IsZero() {
-				flushTimer.Stop()
+				if flushTimer != nil {
+					flushTimer.Stop()
+				}
 				flushC = nil
 			} else {
 				if flushTimer == nil {
@@ -834,6 +905,26 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			}
 		}()
 
+		cancelC := executionCtx.Done()
+		handleEvent := func(message native.Event) {
+			if executionFailure != "" {
+				return
+			}
+			if executionCtx.Err() != nil {
+				projection.cancelPendingPrefill()
+			}
+			if spec.OperationKind == "run.start" && message.Kind == native.EventStatus && message.Status == "running" && message.TurnID == "" {
+				return
+			}
+			if spec.OnSessionStarted != nil && message.Kind == native.EventStatus && message.TurnID != "" {
+				spec.OnSessionStarted(message.SessionID)
+			}
+			if message.Kind == native.EventText && (message.Body != "" || message.Output != "") {
+				emittedResponseText = true
+			}
+			emitProjected(projection.project(message))
+		}
+
 	drainEvents:
 		for {
 			var reviewC <-chan struct{}
@@ -845,23 +936,51 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 				if executionFailure == "" {
 					drainReviews()
 				}
+			case <-cancelC:
+				cancelC = nil
+				projection.cancelPendingPrefill()
 			case message, ok := <-session.Events:
 				if !ok {
 					syncTimer(time.Time{})
 					break drainEvents
 				}
-				if executionFailure != "" {
-					continue
-				}
-				if spec.OperationKind == "run.start" && message.Kind == native.EventStatus && message.Status == "running" && message.TurnID == "" {
-					continue
-				}
-				if message.Kind == native.EventText && (message.Body != "" || message.Output != "") {
-					emittedResponseText = true
-				}
-				emitProjected(projection.project(message))
+				handleEvent(message)
 			case <-flushC:
-				emitProjected(projection.flushUntil(time.Now()))
+				deadline = time.Time{}
+				flushC = nil
+				if executionCtx.Err() != nil {
+					projection.cancelPendingPrefill()
+				}
+				now := time.Now()
+				// Before surfacing a due prefill deadline, drain already-buffered
+				// native events so queued completions or near-completion updates win
+				// without starving responding/reasoning timers or reviews elsewhere.
+				if projection.hasDuePrefill(now) {
+					maxDrain := max(cap(session.Events), 16)
+				drainPrefillBacklog:
+					for drained := 0; drained < maxDrain; drained++ {
+						select {
+						case message, ok := <-session.Events:
+							if !ok {
+								syncTimer(time.Time{})
+								break drainEvents
+							}
+							handleEvent(message)
+							if executionFailure != "" || !projection.hasDuePrefill(now) {
+								break drainPrefillBacklog
+							}
+						default:
+							break drainPrefillBacklog
+						}
+					}
+					now = time.Now()
+				}
+				if executionFailure == "" {
+					if executionCtx.Err() != nil {
+						projection.cancelPendingPrefill()
+					}
+					emitProjected(projection.flushUntil(now))
+				}
 			}
 			if executionFailure == "" {
 				syncTimer(projection.nextDeadline())
@@ -892,11 +1011,13 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			finish(Result{Status: "failed", Error: "provider result channel closed without a result"})
 			return
 		}
+		// A stopped Pi turn can release its resources without exiting its process.
+		cleanupConfirmed := providerResult.ExitConfirmed || (providerResult.Parked && providerResult.Status == "cancelled")
 		if executionFailure != "" {
 			finish(Result{
 				Status:             "failed",
 				Error:              executionFailure,
-				CleanupConfirmed:   providerResult.ExitConfirmed,
+				CleanupConfirmed:   cleanupConfirmed,
 				CleanupUnconfirmed: providerResult.ExitUnconfirmed,
 			})
 			return
@@ -923,7 +1044,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		result := Result{
 			Diagnostics:        providerResult.Diagnostics,
 			FailureCode:        providerResult.FailureCode,
-			CleanupConfirmed:   providerResult.ExitConfirmed,
+			CleanupConfirmed:   cleanupConfirmed,
 			CleanupUnconfirmed: providerResult.ExitUnconfirmed,
 			Status:             providerResult.Status,
 			Output:             providerResult.Output,
@@ -935,7 +1056,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			NativeResume:       providerResult.NativeResume,
 			CompactionCount:    providerResult.CompactionCount,
 			TurnID:             providerResult.TurnID,
-			PreparedParked:     providerResult.Parked,
+			PreparedParked:     spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
 		}
 		finish(result)
 	}()

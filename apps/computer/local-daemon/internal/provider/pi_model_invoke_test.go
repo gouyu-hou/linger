@@ -134,6 +134,9 @@ data: [DONE]
 			piCapturedMessageText(t, captured.Messages[1].Content) != "Fixture source." {
 			t.Fatalf("native json_schema call mutated static system or user prompt (wantSystem=%q): %s", wantSystem, payload)
 		}
+		if captured.Budget != nil {
+			t.Fatal("ordinary model call received a reasoning budget")
+		}
 		if captured.ResponseFormat == nil ||
 			captured.ResponseFormat.Type != "json_schema" ||
 			captured.ResponseFormat.JSONSchema == nil ||
@@ -191,6 +194,7 @@ type piCapturedMessage struct {
 }
 
 type piCapturedChatRequest struct {
+	Budget         *int                `json:"reasoning_budget_tokens"`
 	Model          string              `json:"model"`
 	Stream         bool                `json:"stream"`
 	Messages       []piCapturedMessage `json:"messages"`
@@ -516,5 +520,23 @@ func TestPiModelInvokeUsageSumsCacheAndReasoning(t *testing.T) {
 	}
 	if got == nil || *got != want {
 		t.Fatalf("usage = %+v, want %+v", got, want)
+	}
+}
+
+func TestPiUncodedBadRequest(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{`400 {"error":{"type":"invalid_request_error","message":"arbitrary"}}`, true},
+		{`400 {"error":{"type":"invalid_request_error","code":"model_not_found"}}`, false},
+		{`400 {"error":{"type":"context_length_exceeded"}}`, false},
+		{`413 {"error":{"type":"invalid_request_error"}}`, false},
+		{`{"error":{"type":"invalid_request_error"}}`, false},
+		{"400 request exceeds the context window", false},
+	} {
+		if got := piUncodedBadRequest(tc.raw); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.raw, got, tc.want)
+		}
 	}
 }

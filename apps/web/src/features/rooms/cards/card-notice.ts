@@ -113,7 +113,13 @@ export function cardNoticeLines(
   }
 
   if (card.status === "expired") {
-    return [line(cardsMessages.noticeExpired, { title })];
+    const message =
+      card.outcome_code === "withdrawn_by_agent"
+        ? cardsMessages.noticeWithdrawn
+        : card.outcome_code === "stopped_by_user"
+          ? cardsMessages.noticeStopped
+          : cardsMessages.noticeExpired;
+    return [line(message, { title })];
   }
   if (card.status === "denied") {
     return [
@@ -180,7 +186,17 @@ export function cardNoticeLines(
     }
     case "computer_permission":
       return [line(cardsMessages.noticeGranted, { title, who })];
+    case "web_site_auth": {
+      const site = card.web_site_auth?.site_domain;
+      if (!site) break;
+      return [
+        card.answer?.approval_scope === "always"
+          ? line(cardsMessages.noticeAlwaysAllowedSite, { site, who })
+          : line(cardsMessages.noticeAllowedSiteOnce, { site, who }),
+      ];
+    }
     case "profile_setup_apps":
+    case "profile_setup_web_search":
     case "profile_setup_sources":
       return [
         card.answer?.decision === "skipped"

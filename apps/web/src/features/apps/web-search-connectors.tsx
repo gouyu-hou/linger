@@ -29,11 +29,7 @@ import { formatLocale, type Translation } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { formatUpdatedAt } from "@/lib/date-format";
 import { cn } from "@/lib/cn";
-import {
-  webSearchBackendDescription,
-  webSearchBackendFreeTier,
-  webSearchBackendFreeUse,
-} from "@/features/web-search/web-search-backend-text";
+import { webSearchBackendFreeTier } from "@/features/web-search/web-search-backend-text";
 
 import { WEB_SEARCH_FILTER } from "./app-groups";
 import { AppLogo } from "./app-logo";
@@ -85,7 +81,7 @@ export function WebSearchSection({
             {t(commonMessages.retry)}
           </Button>
         </div>
-      ) : (
+      ) : backends.length > 0 ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {backends.map((backend) => (
             <WebSearchBackendCard
@@ -96,6 +92,13 @@ export function WebSearchSection({
             />
           ))}
         </div>
+      ) : (
+        <p
+          className="py-8 text-center text-sm text-muted-foreground"
+          role="status"
+        >
+          {t(m.noConnectedApps)}
+        </p>
       )}
       {opened && list.data ? (
         <WebSearchBackendDialog
@@ -125,7 +128,6 @@ function WebSearchBackendCard({
   const translation = useTranslation();
   const { t } = translation;
   const state = connectionState(backend, translation);
-  const line = state?.label ?? webSearchBackendDescription(backend, t);
   const canConnect =
     isWebSearchKeyBackend(backend) &&
     (backend.key_state === "none" || state?.tone === "danger");
@@ -149,8 +151,8 @@ function WebSearchBackendCard({
               </span>
             ) : null}
           </span>
-          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-            {state ? (
+          {state ? (
+            <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
               <span
                 aria-hidden
                 className={cn(
@@ -160,11 +162,11 @@ function WebSearchBackendCard({
                     : "bg-[var(--app-status-success-text)]",
                 )}
               />
-            ) : null}
-            <span className="truncate" title={line}>
-              {line}
+              <span className="truncate" title={state.label}>
+                {state.label}
+              </span>
             </span>
-          </span>
+          ) : null}
         </span>
       </button>
       {canConnect ? (
@@ -211,11 +213,6 @@ function WebSearchBackendDialog({
           {backend.free_tier ? (
             <Fact label={t(m.factFreeTier)}>
               {webSearchBackendFreeTier(backend, t) ?? ""}
-            </Fact>
-          ) : null}
-          {backend.tier_text ? (
-            <Fact label={t(m.factFreeUse)}>
-              {webSearchBackendFreeUse(backend, t) ?? ""}
             </Fact>
           ) : null}
           {usage ? <Fact label={t(m.factUsage)}>{usage}</Fact> : null}
@@ -373,8 +370,8 @@ function BackendLogoTile({ backend }: { backend: TeamHubWebSearchBackend }) {
 }
 
 /**
- * The status line of a backend that has a key or a free tier; null for one
- * that still needs a key, whose card shows its description.
+ * The status line of a backend that has a saved key; null for one that still
+ * needs a key, whose card shows its description.
  */
 function connectionState(
   backend: TeamHubWebSearchBackend,
@@ -390,8 +387,6 @@ function connectionState(
       tone: "success",
     };
   }
-  if (backend.tier === "free")
-    return { label: t(m.freeLimited), tone: "success" };
   return null;
 }
 

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
+import { setLanguage } from "@/i18n/language";
 import {
   TeamHubTestServer,
   type TestRouteHandler,
@@ -172,6 +173,24 @@ describe("live Voice Mode transport", () => {
     ).toEqual([]);
   });
 
+  it("keeps the Standard Live notice language current until the call closes", async () => {
+    const f = fixture();
+    const connection = await openVoiceLive({
+      ...f.options,
+      liveEngine: "cascaded",
+    });
+    await setLanguage("zh-CN");
+    await connection.close();
+    await setLanguage("en");
+    const calls = media.publishData.mock.calls as unknown as [Uint8Array][];
+    expect(
+      calls.map(([data]) => JSON.parse(new TextDecoder().decode(data))),
+    ).toEqual([
+      { type: "language", language: "en" },
+      { type: "language", language: "zh-CN" },
+    ]);
+  });
+
   it("reports the live model as waking up until the runtime's provider opens", async () => {
     const runtime = {
       ...participant("agent-runtime"),
@@ -302,6 +321,25 @@ describe("live Voice Mode transport", () => {
     expect(f.release).toHaveBeenCalledOnce();
   });
 
+  it("preserves the GPT-Live turn ID on partial captions", async () => {
+    const f = fixture();
+    const connection = await openVoiceLive({
+      ...f.options,
+      liveEngine: "openai",
+    });
+    emit(
+      "data",
+      packet({ type: "user_partial", turn_id: "lt_1", text: "Draft" }),
+      participant("agent-runtime"),
+      undefined,
+      voiceLiveTopic,
+    );
+    expect(f.options.receive).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "partial", id: "lt_1", text: "Draft" }),
+    );
+    await connection.close();
+  });
+
   it("turns runtime data packets into transcripts and runtime events", async () => {
     const f = fixture();
     const connection = await openVoiceLive(f.options);
@@ -315,7 +353,12 @@ describe("live Voice Mode transport", () => {
     );
     emit(
       "data",
-      packet({ type: "user_turn", turn_id: "lt_1", text: "Weather today" }),
+      packet({
+        type: "user_turn",
+        turn_id: "lt_1",
+        text: "Weather today",
+        continuation_of: "lt_0",
+      }),
       runtime,
       undefined,
       voiceLiveTopic,
@@ -354,6 +397,7 @@ describe("live Voice Mode transport", () => {
         kind: "turn",
         id: "lt_1",
         text: "Weather today",
+        continuationOf: "lt_0",
       }),
     );
     // A later partial never hides behind the finished turn.

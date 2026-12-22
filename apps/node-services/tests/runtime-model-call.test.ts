@@ -638,6 +638,37 @@ describe("Model call executions", () => {
     expect(invokeModel).toHaveBeenCalledTimes(3);
   });
 
+  it.each([
+    ["localmodels-lib-qwen4/Qwen4-35B-A3B", "timed_out", 300],
+    ["localmodels-lib-qwen4/Qwen4-35B-A3B", "failed", 300],
+    ["localmodels-lib-qwen4/Qwen4-35B-A3B", "rate_limited", 5_000],
+    ["localmodels-lib-qwen4/Qwen4-35B-A3B", "output_limited", 5_000],
+    ["localmodels-lib-qwen4/Qwen4-35B-A3B", "canceled", 5_000],
+    // A completed call without text is retried as invalid output.
+    ["localmodels-lib-qwen4/Qwen4-35B-A3B", "completed", 5_000],
+    ["localmodels-byok/openai/gpt-5", "timed_out", 5_000],
+    ["localmodels-byok/Qwen4-35B-A3B", "failed", 5_000],
+    ["localmodels-byok/Qwen4-35B-A3B", "rate_limited", 5_000],
+  ] as const)(
+    "retries Pi model %s after %s with a %dms delay",
+    async (model, outcome, delayMs) => {
+      vi.useFakeTimers();
+      const { modelCall, invokeModel } = setup({
+        placements: [{ ...alice, runtimeType: "pi", model }],
+        runtimeModels: () => [
+          { id: model, runtimeModel: model, isDefault: true, link: "api" },
+        ],
+        outcomes: [{ outcome, duration_ms: 0 }, completed("recovered")],
+      });
+      const call = modelCall.text({ ...work, input: "ping" });
+      await vi.advanceTimersByTimeAsync(delayMs - 1);
+      expect(invokeModel).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(invokeModel).toHaveBeenCalledTimes(2);
+      await expect(call).resolves.toMatchObject({ output: "recovered" });
+    },
+  );
+
   it("fails an offline call at once", async () => {
     const { modelCall, invokeModel } = setup({
       placements: [alice],
@@ -687,6 +718,26 @@ describe("Model call executions", () => {
 describe("Model chains", () => {
   afterEach(() => vi.useRealTimers());
   const owner = { tenantId: "tenant_1", ownerActorId: "alice" };
+  it("keeps timeout retries but stops at an empty answer when corrections are disabled", async () => {
+    vi.useFakeTimers();
+    const { modelCall, invokeModel } = setup({
+      outcomes: [{ outcome: "timed_out", duration_ms: 1 }, completed("")],
+    });
+    const result = modelCall.chain({ ...work, owner }, (chain) =>
+      chain.call({
+        step: "split",
+        input: "question",
+        schemaName: "answer",
+        outputSchema: schema,
+        retryInvalidOutput: false,
+      }),
+    );
+    const failed = result.catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await failed).toMatchObject({ kind: "invalid_output" });
+    expect(invokeModel).toHaveBeenCalledTimes(2);
+  });
+
   const lease = () => ({
     release: vi.fn(),
     borrow: () => ({ release: vi.fn() }),
@@ -1646,7 +1697,10 @@ describe("Structured model invoke outcomes and interactive-isolated background b
         placement: alice,
         input: "huge prompt",
       }),
-    ).rejects.toMatchObject({ kind: "invalid_request" });
+    ).rejects.toMatchObject({
+      kind: "invalid_request",
+      runtimeOutcome: "context_too_long",
+    });
     expect(invokeModel).toHaveBeenCalledTimes(1);
   });
 
@@ -2183,6 +2237,7 @@ describe("Structured model invoke outcomes and interactive-isolated background b
     });
     expect(first.statefulSession).toBe(true);
     expect(first.sessionInstanceId).toBe("inst_42");
+    expect(invokeModel.mock.calls[0]![1].timeoutMs).toBe(45_000);
 
     invokeModel.mockResolvedValueOnce({
       outcome: "failed",

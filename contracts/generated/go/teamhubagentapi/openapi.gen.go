@@ -44,6 +44,7 @@ const (
 	AgentApiErrorCodeArtifactPathConflict       AgentApiErrorCode = "artifact_path_conflict"
 	AgentApiErrorCodeArtifactReferenceInvalid   AgentApiErrorCode = "artifact_reference_invalid"
 	AgentApiErrorCodeArtifactVersionConflict    AgentApiErrorCode = "artifact_version_conflict"
+	AgentApiErrorCodeConflict                   AgentApiErrorCode = "conflict"
 	AgentApiErrorCodeConnectionNotActive        AgentApiErrorCode = "connection_not_active"
 	AgentApiErrorCodeConnectionNotFound         AgentApiErrorCode = "connection_not_found"
 	AgentApiErrorCodeContextIdentityInvalid     AgentApiErrorCode = "context_identity_invalid"
@@ -56,6 +57,8 @@ const (
 	AgentApiErrorCodeInvalidInput               AgentApiErrorCode = "invalid_input"
 	AgentApiErrorCodeInvalidRequest             AgentApiErrorCode = "invalid_request"
 	AgentApiErrorCodeInvalidToolArguments       AgentApiErrorCode = "invalid_tool_arguments"
+	AgentApiErrorCodeLocalSearchDisabled        AgentApiErrorCode = "local_search_disabled"
+	AgentApiErrorCodeLoginSiteRequested         AgentApiErrorCode = "login_site_requested"
 	AgentApiErrorCodeNotFound                   AgentApiErrorCode = "not_found"
 	AgentApiErrorCodeOperationForbidden         AgentApiErrorCode = "operation_forbidden"
 	AgentApiErrorCodePayloadTooLarge            AgentApiErrorCode = "payload_too_large"
@@ -66,6 +69,7 @@ const (
 	AgentApiErrorCodeProviderKeyRequired        AgentApiErrorCode = "provider_key_required"
 	AgentApiErrorCodeProviderRateLimited        AgentApiErrorCode = "provider_rate_limited"
 	AgentApiErrorCodeProviderUnavailable        AgentApiErrorCode = "provider_unavailable"
+	AgentApiErrorCodeRateLimited                AgentApiErrorCode = "rate_limited"
 	AgentApiErrorCodeSearchKeyRequested         AgentApiErrorCode = "search_key_requested"
 	AgentApiErrorCodeSearchQuotaExhausted       AgentApiErrorCode = "search_quota_exhausted"
 	AgentApiErrorCodeTaskFinishConflict         AgentApiErrorCode = "task_finish_conflict"
@@ -94,6 +98,8 @@ func (e AgentApiErrorCode) Valid() bool {
 		return true
 	case AgentApiErrorCodeArtifactVersionConflict:
 		return true
+	case AgentApiErrorCodeConflict:
+		return true
 	case AgentApiErrorCodeConnectionNotActive:
 		return true
 	case AgentApiErrorCodeConnectionNotFound:
@@ -118,6 +124,10 @@ func (e AgentApiErrorCode) Valid() bool {
 		return true
 	case AgentApiErrorCodeInvalidToolArguments:
 		return true
+	case AgentApiErrorCodeLocalSearchDisabled:
+		return true
+	case AgentApiErrorCodeLoginSiteRequested:
+		return true
 	case AgentApiErrorCodeNotFound:
 		return true
 	case AgentApiErrorCodeOperationForbidden:
@@ -138,6 +148,8 @@ func (e AgentApiErrorCode) Valid() bool {
 		return true
 	case AgentApiErrorCodeProviderUnavailable:
 		return true
+	case AgentApiErrorCodeRateLimited:
+		return true
 	case AgentApiErrorCodeSearchKeyRequested:
 		return true
 	case AgentApiErrorCodeSearchQuotaExhausted:
@@ -155,6 +167,27 @@ func (e AgentApiErrorCode) Valid() bool {
 	case AgentApiErrorCodeUnauthenticated:
 		return true
 	case AgentApiErrorCodeVersionConflict:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentApiErrorDetailsNext.
+const (
+	AgentApiErrorDetailsNextBrowserOpen   AgentApiErrorDetailsNext = "browser_open"
+	AgentApiErrorDetailsNextBrowserSearch AgentApiErrorDetailsNext = "browser_search"
+	AgentApiErrorDetailsNextProviderOpen  AgentApiErrorDetailsNext = "provider_open"
+)
+
+// Valid indicates whether the value is a known member of the AgentApiErrorDetailsNext enum.
+func (e AgentApiErrorDetailsNext) Valid() bool {
+	switch e {
+	case AgentApiErrorDetailsNextBrowserOpen:
+		return true
+	case AgentApiErrorDetailsNextBrowserSearch:
+		return true
+	case AgentApiErrorDetailsNextProviderOpen:
 		return true
 	default:
 		return false
@@ -557,6 +590,24 @@ func (e AgentMessageTreeResourceStatus) Valid() bool {
 	case AgentMessageTreeResourceStatusPublished:
 		return true
 	case AgentMessageTreeResourceStatusReused:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPersonalProfileWriteRequestLanguage.
+const (
+	En   AgentPersonalProfileWriteRequestLanguage = "en"
+	ZhCN AgentPersonalProfileWriteRequestLanguage = "zh-CN"
+)
+
+// Valid indicates whether the value is a known member of the AgentPersonalProfileWriteRequestLanguage enum.
+func (e AgentPersonalProfileWriteRequestLanguage) Valid() bool {
+	switch e {
+	case En:
+		return true
+	case ZhCN:
 		return true
 	default:
 		return false
@@ -1172,6 +1223,57 @@ func (e WebConnectResponseStatus) Valid() bool {
 	}
 }
 
+// Defines values for WebFreeSearchSource.
+const (
+	WebFreeSearchSourceDuckDuckGo WebFreeSearchSource = "duckduckgo"
+	WebFreeSearchSourceYou        WebFreeSearchSource = "you"
+)
+
+// Valid indicates whether the value is a known member of the WebFreeSearchSource enum.
+func (e WebFreeSearchSource) Valid() bool {
+	switch e {
+	case WebFreeSearchSourceDuckDuckGo:
+		return true
+	case WebFreeSearchSourceYou:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebLocalSearchEngine.
+const (
+	WebLocalSearchEngineBaidu    WebLocalSearchEngine = "baidu"
+	WebLocalSearchEngineBing     WebLocalSearchEngine = "bing"
+	WebLocalSearchEngineBraveWeb WebLocalSearchEngine = "brave_web"
+	WebLocalSearchEngineGoogle   WebLocalSearchEngine = "google"
+	WebLocalSearchEngineSogou    WebLocalSearchEngine = "sogou"
+	WebLocalSearchEngineYahoo    WebLocalSearchEngine = "yahoo"
+	WebLocalSearchEngineYandex   WebLocalSearchEngine = "yandex"
+)
+
+// Valid indicates whether the value is a known member of the WebLocalSearchEngine enum.
+func (e WebLocalSearchEngine) Valid() bool {
+	switch e {
+	case WebLocalSearchEngineBaidu:
+		return true
+	case WebLocalSearchEngineBing:
+		return true
+	case WebLocalSearchEngineBraveWeb:
+		return true
+	case WebLocalSearchEngineGoogle:
+		return true
+	case WebLocalSearchEngineSogou:
+		return true
+	case WebLocalSearchEngineYahoo:
+		return true
+	case WebLocalSearchEngineYandex:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebOpenRequestBackend.
 const (
 	WebOpenRequestBackendExa       WebOpenRequestBackend = "exa"
@@ -1358,6 +1460,24 @@ func (e WebSearchKeyBackend) Valid() bool {
 	}
 }
 
+// Defines values for WebSearchNoticeKind.
+const (
+	WebSearchNoticeKindQuotaTip WebSearchNoticeKind = "quota_tip"
+	WebSearchNoticeKindSetupTip WebSearchNoticeKind = "setup_tip"
+)
+
+// Valid indicates whether the value is a known member of the WebSearchNoticeKind enum.
+func (e WebSearchNoticeKind) Valid() bool {
+	switch e {
+	case WebSearchNoticeKindQuotaTip:
+		return true
+	case WebSearchNoticeKindSetupTip:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebSearchQuotaFrom.
 const (
 	WebSearchQuotaFromLastResponse WebSearchQuotaFrom = "last_response"
@@ -1451,6 +1571,39 @@ func (e WebSearchRecency) Valid() bool {
 	}
 }
 
+// Defines values for WebSearchResponseBackend.
+const (
+	WebSearchResponseBackendBrave      WebSearchResponseBackend = "brave"
+	WebSearchResponseBackendDuckduckgo WebSearchResponseBackend = "duckduckgo"
+	WebSearchResponseBackendExa        WebSearchResponseBackend = "exa"
+	WebSearchResponseBackendFirecrawl  WebSearchResponseBackend = "firecrawl"
+	WebSearchResponseBackendRustxng    WebSearchResponseBackend = "rustxng"
+	WebSearchResponseBackendTavily     WebSearchResponseBackend = "tavily"
+	WebSearchResponseBackendYou        WebSearchResponseBackend = "you"
+)
+
+// Valid indicates whether the value is a known member of the WebSearchResponseBackend enum.
+func (e WebSearchResponseBackend) Valid() bool {
+	switch e {
+	case WebSearchResponseBackendBrave:
+		return true
+	case WebSearchResponseBackendDuckduckgo:
+		return true
+	case WebSearchResponseBackendExa:
+		return true
+	case WebSearchResponseBackendFirecrawl:
+		return true
+	case WebSearchResponseBackendRustxng:
+		return true
+	case WebSearchResponseBackendTavily:
+		return true
+	case WebSearchResponseBackendYou:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebSearchSearchBackend.
 const (
 	WebSearchSearchBackendBrave      WebSearchSearchBackend = "brave"
@@ -1481,6 +1634,24 @@ func (e WebSearchSearchBackend) Valid() bool {
 	}
 }
 
+// Defines values for WebSiteAuthScope.
+const (
+	WebSiteAuthScopeAlways WebSiteAuthScope = "always"
+	WebSiteAuthScopeOnce   WebSiteAuthScope = "once"
+)
+
+// Valid indicates whether the value is a known member of the WebSiteAuthScope enum.
+func (e WebSiteAuthScope) Valid() bool {
+	switch e {
+	case WebSiteAuthScopeAlways:
+		return true
+	case WebSiteAuthScopeOnce:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ResolveConnectorAccount200JSONResponseBodyStatus.
 const (
 	ResolveConnectorAccount200JSONResponseBodyStatusAccountAmbiguous      ResolveConnectorAccount200JSONResponseBodyStatus = "account_ambiguous"
@@ -1496,6 +1667,21 @@ func (e ResolveConnectorAccount200JSONResponseBodyStatus) Valid() bool {
 	case ResolveConnectorAccount200JSONResponseBodyStatusAuthorizationRequired:
 		return true
 	case ResolveConnectorAccount200JSONResponseBodyStatusReady:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WithdrawConnectorConfirmation200JSONResponseBodyStatus.
+const (
+	Withdrawn WithdrawConnectorConfirmation200JSONResponseBodyStatus = "withdrawn"
+)
+
+// Valid indicates whether the value is a known member of the WithdrawConnectorConfirmation200JSONResponseBodyStatus enum.
+func (e WithdrawConnectorConfirmation200JSONResponseBodyStatus) Valid() bool {
+	switch e {
+	case Withdrawn:
 		return true
 	default:
 		return false
@@ -1672,9 +1858,13 @@ type AgentApiErrorDetails struct {
 	Backend         *string   `json:"backend,omitempty"`
 
 	// ExistingMessageId Identifier of the earlier visible Message in the same Run that matched a rejected duplicate_message send.
-	ExistingMessageId *string `json:"existing_message_id,omitempty"`
-	InteractionId     *string `json:"interaction_id,omitempty"`
-	MessageId         *string `json:"message_id,omitempty"`
+	ExistingMessageId *string               `json:"existing_message_id,omitempty"`
+	InteractionId     *string               `json:"interaction_id,omitempty"`
+	LocalSearch       *WebLocalSearchConfig `json:"local_search,omitempty"`
+	MessageId         *string               `json:"message_id,omitempty"`
+
+	// Next Ordered next actions the Agent or CLI may take after this failure.
+	Next *[]AgentApiErrorDetailsNext `json:"next,omitempty"`
 
 	// Origin requested when the command named the backend the card shows; suggested when it named none and TeamHub picked one.
 	Origin            *AgentApiErrorDetailsOrigin `json:"origin,omitempty"`
@@ -1683,9 +1873,18 @@ type AgentApiErrorDetails struct {
 	RetryAfterSeconds *int                        `json:"retry_after_seconds,omitempty"`
 	RoomId            *string                     `json:"room_id,omitempty"`
 
+	// SiteDomain Registrable domain (eTLD+1) named by a login_site_requested authorization card.
+	SiteDomain *string `json:"site_domain,omitempty"`
+
+	// TipPosted True when TeamHub posted a non-blocking search_key tip card for this failure so the Agent does not ask for a key in prose.
+	TipPosted *bool `json:"tip_posted,omitempty"`
+
 	// UnknownSkills Requested Skill names outside the calling Agent's effective set.
 	UnknownSkills *[]string `json:"unknown_skills,omitempty"`
 }
+
+// AgentApiErrorDetailsNext defines model for AgentApiErrorDetails.Next.
+type AgentApiErrorDetailsNext string
 
 // AgentApiErrorDetailsOrigin requested when the command named the backend the card shows; suggested when it named none and TeamHub picked one.
 type AgentApiErrorDetailsOrigin string
@@ -2454,12 +2653,18 @@ type AgentPersonalProfileQueryRequest = map[string]interface{}
 type AgentPersonalProfileResponse struct {
 	// Current The current revision, or null when the owner has no Personal Profile yet.
 	Current *AgentPersonalProfileRevision `json:"current"`
+
+	// OutputLanguage The owner's language tag for Profile prose, including the first revision.
+	OutputLanguage *string `json:"output_language,omitempty"`
 }
 
 // AgentPersonalProfileRevision The current revision, or null when the owner has no Personal Profile yet.
 type AgentPersonalProfileRevision struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt Timestamp `json:"created_at"`
+
+	// Language Language of this revision, absent when unknown. Compare with output_language on a substantive update.
+	Language *string `json:"language,omitempty"`
 
 	// Markdown The Markdown TeamHub rendered from profile; edit profile, not this.
 	Markdown string `json:"markdown"`
@@ -2470,6 +2675,9 @@ type AgentPersonalProfileRevision struct {
 	// RevisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RevisionId Id        `json:"revision_id"`
 	SourceApps *[]string `json:"source_apps,omitempty"`
+
+	// TranslateOnUpdate Whether a substantive update must translate all prose. Absent when the revision has no language tag.
+	TranslateOnUpdate *bool `json:"translate_on_update,omitempty"`
 }
 
 // AgentPersonalProfileWriteRequest defines model for AgentPersonalProfileWriteRequest.
@@ -2480,12 +2688,18 @@ type AgentPersonalProfileWriteRequest struct {
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
 	InvocationId AgentInvocationId `json:"invocation_id"`
 
+	// Language The output_language used to draft this revision. Older clients may omit it.
+	Language *AgentPersonalProfileWriteRequestLanguage `json:"language,omitempty"`
+
 	// Profile The structured Personal Profile. Text fields are plain text: no line may start with "#", and scripts and images are rejected. Individual modules may be empty, while at least one module must carry content. TeamHub renders the Markdown (omitting empty modules). Invalid documents are rejected with profile_document_invalid or profile_module_empty and an issue naming the field.
 	Profile PersonalProfileDocument `json:"profile"`
 
 	// SourceApps App keys actually used as evidence for this complete Profile; omit when unknown.
 	SourceApps *[]string `json:"source_apps,omitempty"`
 }
+
+// AgentPersonalProfileWriteRequestLanguage The output_language used to draft this revision. Older clients may omit it.
+type AgentPersonalProfileWriteRequestLanguage string
 
 // AgentPersonalProfileWriteResponse defines model for AgentPersonalProfileWriteResponse.
 type AgentPersonalProfileWriteResponse struct {
@@ -3162,6 +3376,9 @@ type DocumentCommentTextSegment struct {
 
 // DocumentSegment defines model for DocumentSegment.
 type DocumentSegment struct {
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId *Id `json:"capture_id,omitempty"`
+
 	// Content User-visible Document label included in raw_message.
 	Content string `json:"content"`
 
@@ -3234,7 +3451,7 @@ type Id = string
 // ManifestVersion Immutable strict Semantic Version for a Skill Manifest.
 type ManifestVersion = string
 
-// MeetingNotesSegment A finished recording's quick notes, which TeamHub writes from its transcript after posting the recording and transcript. Clients read them from the Capture's quick_notes. Only TeamHub creates it.
+// MeetingNotesSegment A recording's quick notes. TeamHub may post this segment before the recording and transcript when recovering speech. Clients read the Capture's quick_notes. Only TeamHub creates it.
 type MeetingNotesSegment struct {
 	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	CaptureId Id `json:"capture_id"`
@@ -3446,21 +3663,32 @@ type TrackingItemVersion struct {
 	Id               string `json:"id"`
 }
 
+// UpdateWebLocalSearchConfigRequest defines model for UpdateWebLocalSearchConfigRequest.
+type UpdateWebLocalSearchConfigRequest struct {
+	Enabled     *bool                   `json:"enabled,omitempty"`
+	FreeSources *[]WebFreeSearchSource  `json:"free_sources,omitempty"`
+	Limit       *int                    `json:"limit,omitempty"`
+	Sources     *[]WebLocalSearchEngine `json:"sources,omitempty"`
+}
+
 // WebBackendsQuery defines model for WebBackendsQuery.
 type WebBackendsQuery struct {
-	// Backend A web search backend. duckduckgo searches without a key. direct opens pages only and is fetched by the Agent CLI on the Agent's computer; TeamHub never fetches a page itself.
+	// Backend A web search backend. tavily, brave, firecrawl and exa take an API key saved in the product; direct opens pages on the Agent's computer. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	Backend *WebSearchBackendId `json:"backend,omitempty"`
+
+	// IncludeQuota When false, TeamHub lists backends and settings without calling any provider usage endpoint.
+	IncludeQuota *bool `json:"include_quota,omitempty"`
 }
 
 // WebConnectRequest defines model for WebConnectRequest.
 type WebConnectRequest struct {
-	// Backend A backend that takes an API key saved in the product.
+	// Backend A backend that takes an API key saved in the product. you is deprecated and removed; naming it fails with 400 invalid_input.
 	Backend WebSearchKeyBackend `json:"backend"`
 }
 
 // WebConnectResponse defines model for WebConnectResponse.
 type WebConnectResponse struct {
-	// Backend One backend with the static text a client shows for it and its live state. status is ready when a call would run now: DuckDuckGo and direct always, You.com also without a key, the others with a key that is not rejected.
+	// Backend One backend with the static text a client shows for it and its live state. status is ready when a call would run now: direct always, and the keyed search backends (tavily, brave, firecrawl, exa) with a saved key that is not rejected.
 	Backend       *WebSearchBackend        `json:"backend,omitempty"`
 	InteractionId *string                  `json:"interaction_id,omitempty"`
 	MessageId     *string                  `json:"message_id,omitempty"`
@@ -3470,6 +3698,36 @@ type WebConnectResponse struct {
 
 // WebConnectResponseStatus defines model for WebConnectResponse.Status.
 type WebConnectResponseStatus string
+
+// WebFreeSearchSource Built-in keyless free search source run locally in parallel.
+type WebFreeSearchSource string
+
+// WebLocalSearchConfig defines model for WebLocalSearchConfig.
+type WebLocalSearchConfig struct {
+	// AvailableEngines All local browser search engines supported by the product.
+	AvailableEngines []WebLocalSearchEngine `json:"available_engines"`
+
+	// AvailableFreeSources All built-in keyless parallel free search sources supported by the product.
+	AvailableFreeSources []WebFreeSearchSource `json:"available_free_sources"`
+
+	// Enabled Whether local and built-in free search fallback is enabled for this Human.
+	Enabled bool `json:"enabled"`
+
+	// FreeSources Built-in keyless free sources run concurrently with local browser engines.
+	FreeSources []WebFreeSearchSource `json:"free_sources"`
+
+	// Limit Default total merged results returned per search (1-20).
+	Limit int `json:"limit"`
+
+	// MaxEngines Maximum number of local browser engines allowed at once.
+	MaxEngines int `json:"max_engines"`
+
+	// Sources Selected local browser engines (at least 1).
+	Sources []WebLocalSearchEngine `json:"sources"`
+}
+
+// WebLocalSearchEngine Local anonymous headless browser search engine identifier.
+type WebLocalSearchEngine string
 
 // WebOpenRequest defines model for WebOpenRequest.
 type WebOpenRequest struct {
@@ -3493,7 +3751,7 @@ type WebOpenResponse struct {
 	Url string `json:"url"`
 }
 
-// WebSearchBackend One backend with the static text a client shows for it and its live state. status is ready when a call would run now: DuckDuckGo and direct always, You.com also without a key, the others with a key that is not rejected.
+// WebSearchBackend One backend with the static text a client shows for it and its live state. status is ready when a call would run now: direct always, and the keyed search backends (tavily, brave, firecrawl, exa) with a saved key that is not rejected.
 type WebSearchBackend struct {
 	Commands []WebSearchCommand `json:"commands"`
 
@@ -3506,7 +3764,7 @@ type WebSearchBackend struct {
 	// FreeTier The provider's free allowance, for display.
 	FreeTier *string `json:"free_tier,omitempty"`
 
-	// Id A web search backend. duckduckgo searches without a key. direct opens pages only and is fetched by the Agent CLI on the Agent's computer; TeamHub never fetches a page itself.
+	// Id A web search backend. tavily, brave, firecrawl and exa take an API key saved in the product; direct opens pages on the Agent's computer. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	Id       WebSearchBackendId       `json:"id"`
 	KeyState WebSearchBackendKeyState `json:"key_state"`
 
@@ -3530,7 +3788,7 @@ type WebSearchBackend struct {
 	Quota  *WebSearchQuota        `json:"quota,omitempty"`
 	Status WebSearchBackendStatus `json:"status"`
 
-	// Tier How a call to the backend runs now. key: with an API key saved in the product (or one it still needs); free: without a key, on a free service with limits that TeamHub does not count (DuckDuckGo, and You.com without a key); none: direct, which needs no account.
+	// Tier How a call to the backend runs now. key: with an API key saved in the product (or one it still needs); free: retained in the enum for backward compatibility with older clients; none: direct, which needs no account.
 	Tier WebSearchBackendTier `json:"tier"`
 
 	// TierText A short display line for the tier, set for free.
@@ -3543,25 +3801,28 @@ type WebSearchBackendKeyState string
 // WebSearchBackendStatus defines model for WebSearchBackend.Status.
 type WebSearchBackendStatus string
 
-// WebSearchBackendTier How a call to the backend runs now. key: with an API key saved in the product (or one it still needs); free: without a key, on a free service with limits that TeamHub does not count (DuckDuckGo, and You.com without a key); none: direct, which needs no account.
+// WebSearchBackendTier How a call to the backend runs now. key: with an API key saved in the product (or one it still needs); free: retained in the enum for backward compatibility with older clients; none: direct, which needs no account.
 type WebSearchBackendTier string
 
-// WebSearchBackendId A web search backend. duckduckgo searches without a key. direct opens pages only and is fetched by the Agent CLI on the Agent's computer; TeamHub never fetches a page itself.
+// WebSearchBackendId A web search backend. tavily, brave, firecrawl and exa take an API key saved in the product; direct opens pages on the Agent's computer. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 type WebSearchBackendId string
 
-// WebSearchBackendList Every backend in TeamHub's default order. default_search is the backend a search without one uses now: the default a Human saved (chosen_default_search) even when its key stopped working, else the first backend with a usable key in that order, else duckduckgo.
+// WebSearchBackendList Every active backend in TeamHub's default order. default_search is the backend a search without one uses now: the default a Human saved (chosen_default_search) when usable, else the first backend with a usable key in order (tavily, brave, firecrawl, exa). Absent when no usable key is saved.
 type WebSearchBackendList struct {
-	Backends []WebSearchBackend `json:"backends"`
+	// AllowProviderOpen When true, automatic fallback during default web open may send public web pages that cannot be read locally to a connected provider extractor (Firecrawl, Tavily, or Exa). Explicit provider calls to POST /api/agent/v1/web/open specify a backend directly. Private and intranet addresses are never sent. Defaults to false.
+	AllowProviderOpen *bool              `json:"allow_provider_open,omitempty"`
+	Backends          []WebSearchBackend `json:"backends"`
 
 	// CanSaveKeys False when the deployment has no TEAMHUB_SECRET_ENCRYPTION_KEY to seal keys with.
 	CanSaveKeys bool `json:"can_save_keys"`
 
-	// ChosenDefaultSearch A backend that runs searches.
+	// ChosenDefaultSearch A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	ChosenDefaultSearch *WebSearchSearchBackend `json:"chosen_default_search,omitempty"`
 	DefaultOpen         string                  `json:"default_open"`
 
-	// DefaultSearch A backend that runs searches.
-	DefaultSearch WebSearchSearchBackend `json:"default_search"`
+	// DefaultSearch A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
+	DefaultSearch *WebSearchSearchBackend `json:"default_search,omitempty"`
+	LocalSearch   *WebLocalSearchConfig   `json:"local_search,omitempty"`
 }
 
 // WebSearchCommand defines model for WebSearchCommand.
@@ -3570,8 +3831,26 @@ type WebSearchCommand string
 // WebSearchFilter defines model for WebSearchFilter.
 type WebSearchFilter string
 
-// WebSearchKeyBackend A backend that takes an API key saved in the product.
+// WebSearchKeyBackend A backend that takes an API key saved in the product. you is deprecated and removed; naming it fails with 400 invalid_input.
 type WebSearchKeyBackend string
+
+// WebSearchNoticeKind defines model for WebSearchNoticeKind.
+type WebSearchNoticeKind string
+
+// WebSearchNoticeRequest defines model for WebSearchNoticeRequest.
+type WebSearchNoticeRequest struct {
+	// Backend A backend that takes an API key saved in the product. you is deprecated and removed; naming it fails with 400 invalid_input.
+	Backend     *WebSearchKeyBackend `json:"backend,omitempty"`
+	EnginesUsed *[]string            `json:"engines_used,omitempty"`
+	Kind        WebSearchNoticeKind  `json:"kind"`
+}
+
+// WebSearchNoticeResponse defines model for WebSearchNoticeResponse.
+type WebSearchNoticeResponse struct {
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId *Id  `json:"message_id,omitempty"`
+	Posted    bool `json:"posted"`
+}
 
 // WebSearchQuota What is left on the backend's account. from says where the numbers came from: provider is the provider's official usage endpoint read for this response; last_response is the rate-limit headers of the last call (Brave), as of observed_at; unavailable carries no numbers and reason says why.
 type WebSearchQuota struct {
@@ -3584,7 +3863,7 @@ type WebSearchQuota struct {
 	ObservedAt *Timestamp `json:"observed_at,omitempty"`
 	Plan       *string    `json:"plan,omitempty"`
 
-	// Reason no_key: no key is saved; not_reported: there is no usage endpoint to read (keyless You.com, DuckDuckGo, Exa, direct); not_observed: Brave has answered no call yet; key_rejected: the provider refused the saved key; provider_unavailable: the usage endpoint did not answer in time.
+	// Reason no_key: no key is saved; not_reported: there is no usage endpoint to read (Exa, direct); not_observed: Brave has answered no call yet; key_rejected: the provider refused the saved key; provider_unavailable: the usage endpoint did not answer in time.
 	Reason    *WebSearchQuotaReason `json:"reason,omitempty"`
 	Remaining *float32              `json:"remaining,omitempty"`
 
@@ -3596,7 +3875,7 @@ type WebSearchQuota struct {
 // WebSearchQuotaFrom defines model for WebSearchQuota.From.
 type WebSearchQuotaFrom string
 
-// WebSearchQuotaReason no_key: no key is saved; not_reported: there is no usage endpoint to read (keyless You.com, DuckDuckGo, Exa, direct); not_observed: Brave has answered no call yet; key_rejected: the provider refused the saved key; provider_unavailable: the usage endpoint did not answer in time.
+// WebSearchQuotaReason no_key: no key is saved; not_reported: there is no usage endpoint to read (Exa, direct); not_observed: Brave has answered no call yet; key_rejected: the provider refused the saved key; provider_unavailable: the usage endpoint did not answer in time.
 type WebSearchQuotaReason string
 
 // WebSearchQuotaUnit defines model for WebSearchQuota.Unit.
@@ -3607,8 +3886,11 @@ type WebSearchRecency string
 
 // WebSearchRequest defines model for WebSearchRequest.
 type WebSearchRequest struct {
-	// Backend A backend that runs searches.
+	// Backend A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	Backend *WebSearchSearchBackend `json:"backend,omitempty"`
+
+	// ClientFallbackReceipt When true, the caller reports a lightweight Room notice only after local fallback search actually succeeds, so TeamHub suppresses pre-fallback tip cards on 503/402.
+	ClientFallbackReceipt *bool `json:"client_fallback_receipt,omitempty"`
 
 	// Limit Defaults to 10.
 	Limit   *int              `json:"limit,omitempty"`
@@ -3621,8 +3903,16 @@ type WebSearchRequest struct {
 
 // WebSearchResponse defines model for WebSearchResponse.
 type WebSearchResponse struct {
-	Results []WebSearchResult `json:"results"`
+	// Backend A backend reported on a search response, including managed sidecar metasearch (rustxng) alongside key-backed providers.
+	Backend *WebSearchResponseBackend `json:"backend,omitempty"`
+
+	// EnginesUsed Upstream engines that contributed results for metasearch backends.
+	EnginesUsed *[]string         `json:"engines_used,omitempty"`
+	Results     []WebSearchResult `json:"results"`
 }
+
+// WebSearchResponseBackend A backend reported on a search response, including managed sidecar metasearch (rustxng) alongside key-backed providers.
+type WebSearchResponseBackend string
 
 // WebSearchResult defines model for WebSearchResult.
 type WebSearchResult struct {
@@ -3633,8 +3923,51 @@ type WebSearchResult struct {
 	Url         string  `json:"url"`
 }
 
-// WebSearchSearchBackend A backend that runs searches.
+// WebSearchSearchBackend A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 type WebSearchSearchBackend string
+
+// WebSiteAuthCheckRequest defines model for WebSiteAuthCheckRequest.
+type WebSiteAuthCheckRequest struct {
+	// RequestIfMissing When true (default), posts or reuses a blocking web_site_auth decision card and returns 409 login_site_requested when no active grant exists. When false (used by the Local Computer Daemon to re-verify a grant before opening a signed-in window), returns 200 with authorized=false without posting a card.
+	RequestIfMissing *bool  `json:"request_if_missing,omitempty"`
+	Url              string `json:"url"`
+}
+
+// WebSiteAuthCheckResponse defines model for WebSiteAuthCheckResponse.
+type WebSiteAuthCheckResponse struct {
+	AgentId    *string `json:"agent_id,omitempty"`
+	Authorized bool    `json:"authorized"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt *Timestamp `json:"expires_at,omitempty"`
+
+	// GrantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	GrantId *Id `json:"grant_id,omitempty"`
+
+	// Scope once grants signed-in local browser reads for 1 hour; always grants persistent access until revoked by the Human.
+	Scope      *WebSiteAuthScope `json:"scope,omitempty"`
+	SiteDomain string            `json:"site_domain"`
+	TenantId   *string           `json:"tenant_id,omitempty"`
+}
+
+// WebSiteAuthScope once grants signed-in local browser reads for 1 hour; always grants persistent access until revoked by the Human.
+type WebSiteAuthScope string
+
+// WebSiteReceiptRequest defines model for WebSiteReceiptRequest.
+type WebSiteReceiptRequest struct {
+	PagesIncrement *int    `json:"pages_increment,omitempty"`
+	RunId          *string `json:"run_id,omitempty"`
+	SiteDomain     string  `json:"site_domain"`
+	Url            *string `json:"url,omitempty"`
+}
+
+// WebSiteReceiptResponse defines model for WebSiteReceiptResponse.
+type WebSiteReceiptResponse struct {
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId  *Id    `json:"message_id,omitempty"`
+	PageCount  int    `json:"page_count"`
+	SiteDomain string `json:"site_domain"`
+}
 
 // CLIFileDocumentId defines model for CLIFileDocumentId.
 type CLIFileDocumentId = string
@@ -3700,6 +4033,14 @@ type SetConnectorAutoRemindersJSONBody struct {
 	ConnectionId string `json:"connection_id"`
 	Enabled      bool   `json:"enabled"`
 }
+
+// WithdrawConnectorConfirmationJSONBody defines parameters for WithdrawConnectorConfirmation.
+type WithdrawConnectorConfirmationJSONBody struct {
+	InteractionId string `json:"interaction_id"`
+}
+
+// WithdrawConnectorConfirmation200JSONResponseBodyStatus defines parameters for WithdrawConnectorConfirmation.
+type WithdrawConnectorConfirmation200JSONResponseBodyStatus string
 
 // PrepareConnectorFileUploadJSONBody defines parameters for PrepareConnectorFileUpload.
 type PrepareConnectorFileUploadJSONBody struct {
@@ -3767,6 +4108,15 @@ type RequestAgentComputerPermissions200JSONResponseBodyStatus string
 // GetAgentComputerPermissionsJSONBody defines parameters for GetAgentComputerPermissions.
 type GetAgentComputerPermissionsJSONBody = map[string]interface{}
 
+// PostAgentComputerProgressScreenshotMultipartBody defines parameters for PostAgentComputerProgressScreenshot.
+type PostAgentComputerProgressScreenshotMultipartBody struct {
+	// File Raw screenshot image bytes, filename "screenshot", at most 5 MiB.
+	File openapi_types.File `json:"file"`
+
+	// Metadata Strict JSON metadata object (at most 16 KiB) sent before the file part: invocation_id, media_type (image/jpeg, image/png, or image/webp), size_bytes (1..5242880), sha256 (64 lowercase hex), optional filename (validated; stored name is server-derived), and optional summary (single-line plain text up to 120 runes, no URLs, @mentions, or Markdown syntax; omit for image-only).
+	Metadata string `json:"metadata"`
+}
+
 // PublicListAgentCLIFilesParams defines parameters for PublicListAgentCLIFiles.
 type PublicListAgentCLIFilesParams struct {
 	AfterId *string `form:"after_id,omitempty" json:"after_id,omitempty"`
@@ -3829,6 +4179,9 @@ type ListConnectorAutoRemindersJSONRequestBody = ListConnectorAutoRemindersJSONB
 // SetConnectorAutoRemindersJSONRequestBody defines body for SetConnectorAutoReminders for application/json ContentType.
 type SetConnectorAutoRemindersJSONRequestBody SetConnectorAutoRemindersJSONBody
 
+// WithdrawConnectorConfirmationJSONRequestBody defines body for WithdrawConnectorConfirmation for application/json ContentType.
+type WithdrawConnectorConfirmationJSONRequestBody WithdrawConnectorConfirmationJSONBody
+
 // ListAgentConnectedAppsJSONRequestBody defines body for ListAgentConnectedApps for application/json ContentType.
 type ListAgentConnectedAppsJSONRequestBody = AgentListConnectedAppsRequest
 
@@ -3864,6 +4217,9 @@ type RequestAgentComputerPermissionsJSONRequestBody RequestAgentComputerPermissi
 
 // GetAgentComputerPermissionsJSONRequestBody defines body for GetAgentComputerPermissions for application/json ContentType.
 type GetAgentComputerPermissionsJSONRequestBody = GetAgentComputerPermissionsJSONBody
+
+// PostAgentComputerProgressScreenshotMultipartRequestBody defines body for PostAgentComputerProgressScreenshot for multipart/form-data ContentType.
+type PostAgentComputerProgressScreenshotMultipartRequestBody PostAgentComputerProgressScreenshotMultipartBody
 
 // SubmitAgentCreationApprovalRequestJSONRequestBody defines body for SubmitAgentCreationApprovalRequest for application/json ContentType.
 type SubmitAgentCreationApprovalRequestJSONRequestBody = AgentRoomCreationApprovalRequest
@@ -3982,11 +4338,23 @@ type ListAgentWebBackendsJSONRequestBody = WebBackendsQuery
 // ConnectAgentWebBackendJSONRequestBody defines body for ConnectAgentWebBackend for application/json ContentType.
 type ConnectAgentWebBackendJSONRequestBody = WebConnectRequest
 
+// ConfigureAgentWebLocalSearchJSONRequestBody defines body for ConfigureAgentWebLocalSearch for application/json ContentType.
+type ConfigureAgentWebLocalSearchJSONRequestBody = UpdateWebLocalSearchConfigRequest
+
 // OpenAgentWebPageJSONRequestBody defines body for OpenAgentWebPage for application/json ContentType.
 type OpenAgentWebPageJSONRequestBody = WebOpenRequest
 
 // SearchAgentWebJSONRequestBody defines body for SearchAgentWeb for application/json ContentType.
 type SearchAgentWebJSONRequestBody = WebSearchRequest
+
+// RecordAgentWebSearchNoticeJSONRequestBody defines body for RecordAgentWebSearchNotice for application/json ContentType.
+type RecordAgentWebSearchNoticeJSONRequestBody = WebSearchNoticeRequest
+
+// CheckAgentWebSiteAuthorizationJSONRequestBody defines body for CheckAgentWebSiteAuthorization for application/json ContentType.
+type CheckAgentWebSiteAuthorizationJSONRequestBody = WebSiteAuthCheckRequest
+
+// RecordAgentWebSiteReceiptJSONRequestBody defines body for RecordAgentWebSiteReceipt for application/json ContentType.
+type RecordAgentWebSiteReceiptJSONRequestBody = WebSiteReceiptRequest
 
 // AsAgentTextMessageSegment returns the union data inside the AgentCreationMessageSegment as a AgentTextMessageSegment
 func (t AgentCreationMessageSegment) AsAgentTextMessageSegment() (AgentTextMessageSegment, error) {

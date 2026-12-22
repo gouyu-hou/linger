@@ -313,6 +313,29 @@ func (a *App) updateDocumentDraftTitle(c *gin.Context) {
 	c.JSON(http.StatusOK, documentModel(result.Document))
 }
 
+func (a *App) replaceDocumentMarkdown(c *gin.Context) {
+	var request struct {
+		ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
+		Markdown          *string    `json:"markdown"`
+		Title             *string    `json:"title,omitempty"`
+	}
+	if decodeJSON(c, &request) != nil || request.Markdown == nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Document Markdown input is invalid")
+		return
+	}
+	result, err := a.documents.ReplaceMarkdown(c.Request.Context(), document.ReplaceMarkdownInput{
+		AccountID:         currentPrincipal(c).Session.AccountID,
+		DocumentID:        c.Param("documentId"),
+		Markdown:          *request.Markdown,
+		Title:             request.Title,
+		ExpectedUpdatedAt: request.ExpectedUpdatedAt,
+	})
+	if a.writeUnifiedDocumentError(c, "replace Document Markdown", err) {
+		return
+	}
+	c.JSON(http.StatusOK, documentModel(result))
+}
+
 func (a *App) trashDocument(c *gin.Context) {
 	err := a.documents.Trash(c.Request.Context(), document.TrashDocumentInput{
 		AccountID: currentPrincipal(c).Session.AccountID, DocumentID: c.Param("documentId"),
@@ -662,6 +685,39 @@ func (a *App) moveMySharedDocument(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+func librarySelection(c *gin.Context, request httpapi.LibraryDocumentSelection) document.LibrarySelection {
+	return document.LibrarySelection{
+		AccountID: currentPrincipal(c).Session.AccountID, TenantID: c.Param("tenantId"),
+		View: document.View(request.View), SourceFolderID: request.SourceFolderId, DocumentIDs: request.DocumentIds,
+	}
+}
+
+func (a *App) moveLibraryDocuments(c *gin.Context) {
+	var request httpapi.LibraryDocumentMoveRequest
+	if decodeJSON(c, &request) != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Document move request is invalid")
+		return
+	}
+	target := request.Destination
+	err := a.documents.MoveLibraryDocuments(c.Request.Context(), librarySelection(c, request.Selection),
+		target.ParentId, target.MoveToRoot != nil && *target.MoveToRoot)
+	if !a.writeUnifiedDocumentError(c, "move Library Documents", err) {
+		c.Status(http.StatusNoContent)
+	}
+}
+
+func (a *App) trashLibraryDocuments(c *gin.Context) {
+	var request httpapi.LibraryDocumentSelection
+	if decodeJSON(c, &request) != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Document deletion request is invalid")
+		return
+	}
+	err := a.documents.TrashLibraryDocuments(c.Request.Context(), librarySelection(c, request))
+	if !a.writeUnifiedDocumentError(c, "trash Library Documents", err) {
+		c.Status(http.StatusNoContent)
+	}
 }
 
 func (a *App) createMyDocumentFolder(c *gin.Context) {

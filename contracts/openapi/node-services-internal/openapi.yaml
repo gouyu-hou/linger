@@ -1553,6 +1553,13 @@ paths:
           $ref: "#/components/schemas/TeamHubId"
     post:
       operationId: generateWikiRefreshCandidates
+      parameters:
+        - name: X-Linger-Output-Language
+          in: header
+          description: The Wiki owner's explicit language choice. Without it, follow the source language.
+          schema:
+            type: string
+            enum: [en, zh-CN]
       summary: Generate a complete Markdown candidate set from frozen Document Versions
       description: |
         TeamHub supplies exact immutable Version bytes from one admitted Wiki refresh.
@@ -3789,6 +3796,9 @@ components:
           type: integer
           minimum: 1000
           maximum: 60000
+        allow_retry:
+          type: boolean
+          description: Defaults to true. Set false when recovery has already consumed the one pre-output retry for this turn.
         warmup:
           type: boolean
           description: True when pre-warming a resident Live session without expecting user-facing speech or tool calls.

@@ -34,19 +34,32 @@ import (
 // any web search key; a Room creation runs in its decision; a Document access
 // card follows the Document access request it shows.
 const (
-	DecisionKindConnectorWrite      = "connector_write"
-	DecisionKindAgentChange         = "agent_change"
-	DecisionKindQuestion            = "question"
-	DecisionKindRuntimePermission   = "runtime_permission"
-	DecisionKindProfileSetupApps    = "profile_setup_apps"
-	DecisionKindProfileSetupSources = "profile_setup_sources"
-	DecisionKindConnectionAuth      = "connection_auth"
-	DecisionKindProviderKey         = "provider_key"
-	DecisionKindBrowserConnection   = "browser_connection"
-	DecisionKindRoomCreation        = "room_creation"
-	DecisionKindComputerPermission  = "computer_permission"
-	DecisionKindSearchKey           = "search_key"
+	DecisionKindConnectorWrite        = "connector_write"
+	DecisionKindAgentChange           = "agent_change"
+	DecisionKindQuestion              = "question"
+	DecisionKindRuntimePermission     = "runtime_permission"
+	DecisionKindProfileSetupApps      = "profile_setup_apps"
+	DecisionKindProfileSetupWebSearch = "profile_setup_web_search"
+	DecisionKindProfileSetupSources   = "profile_setup_sources"
+	DecisionKindConnectionAuth        = "connection_auth"
+	DecisionKindProviderKey           = "provider_key"
+	DecisionKindBrowserConnection     = "browser_connection"
+	DecisionKindRoomCreation          = "room_creation"
+	DecisionKindComputerPermission    = "computer_permission"
+	DecisionKindSearchKey             = "search_key"
+	DecisionKindWebSiteAuth           = "web_site_auth"
+
+	// OutcomeCodeWithdrawnByAgent marks an expired decision card that its
+	// requesting Agent explicitly withdrew before a Human decided it.
+	OutcomeCodeWithdrawnByAgent = "withdrawn_by_agent"
+	// OutcomeCodeStoppedByUser marks an expired decision card invalidated by
+	// an explicit user Stop on the originating Run.
+	OutcomeCodeStoppedByUser = "stopped_by_user"
 )
+
+// ErrRunStopped is returned when a connected-app confirmation cannot be
+// created because its originating Run received an explicit user Stop.
+var ErrRunStopped = errors.New("source run was stopped")
 
 // decisionTTL bounds how long a Connector write or Agent change waits for its
 // Human; an undecided card then expires without running. A delegated Task's
@@ -67,6 +80,10 @@ type DecisionCommand struct {
 	// RunID is the Local Run that asked, recorded on the card Message so the
 	// Run's reply obligations wait for the decision.
 	RunID string
+	// ClaimedRunID carries the raw Run claim from the incoming request header so
+	// an explicitly stopped Run that already reached terminal "canceled" still
+	// blocks late confirmation-card creation.
+	ClaimedRunID string
 	// AlterEgoTaskID is set when a delegated Task's AlterEgo asked: the result
 	// then wakes that Task instead of @mentioning the Agent in the Room. A
 	// permission card of an AlterEgo Context sets it from the Context.
@@ -81,6 +98,7 @@ type DecisionCommand struct {
 	BrowserConnection  *BrowserConnectionDecision
 	ComputerPermission *ComputerPermissionDecision
 	SearchKey          *SearchKeyDecision
+	WebSiteAuth        *WebSiteAuthDecision
 }
 
 // decisionDraft is a command's card before it is stored.
@@ -101,7 +119,8 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 	set := 0
 	for _, present := range []bool{command.ConnectorWrite != nil, command.AgentChange != nil, command.Question != nil,
 		command.RuntimePermission != nil, command.ConnectionAuth != nil, command.ProviderKey != nil,
-		command.BrowserConnection != nil, command.ComputerPermission != nil, command.SearchKey != nil} {
+		command.BrowserConnection != nil, command.ComputerPermission != nil, command.SearchKey != nil,
+		command.WebSiteAuth != nil} {
 		if present {
 			set++
 		}
@@ -143,6 +162,8 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 		return command.ComputerPermission.draft()
 	case command.SearchKey != nil:
 		return command.SearchKey.draft()
+	case command.WebSiteAuth != nil:
+		return command.WebSiteAuth.draft()
 	default:
 		permission := command.RuntimePermission
 		if permission.ContextKey == "" || permission.ActionDigest == "" || len(permission.Runtime) == 0 || strings.TrimSpace(permission.Card.Title) == "" {
@@ -243,10 +264,33 @@ func (s *Service) CreateDecision(
 		return CreateResult{}, err
 	}
 	defer tx.Rollback(ctx)
+	// Enforce Run-before-Room lock order: verify the originating Run has not
+	// received an explicit user Stop before taking the Room membership lock,
+	// including when a late request arrives after the Run became terminal.
+	if command.ConnectorWrite != nil {
+		checkRunID := strings.TrimSpace(command.RunID)
+		if checkRunID == "" {
+			checkRunID = strings.TrimSpace(command.ClaimedRunID)
+		}
+		if checkRunID != "" {
+			stopped, err := isOwnedRunExplicitlyStopped(ctx, tx, checkRunID, agentManagementID, command.Principal)
+			if err != nil {
+				return CreateResult{}, err
+			}
+			if stopped {
+				return CreateResult{}, ErrRunStopped
+			}
+		}
+	}
 	// A pending connection card is reused, so its lookup and insert run under
-	// the Room membership lock.
+	// the Room membership lock. Non-blocking search_key tips take their wider
+	// Human-level cooldown lock first so lock order stays Human -> Room -> rows.
 	if draft.connection {
-		if err := lockDecisionRoom(ctx, tx, roomID); err != nil {
+		var humanTipLockKey string
+		if command.SearchKey != nil && isNonBlockingSearchKeyReason(command.SearchKey.Reason) {
+			humanTipLockKey = command.DeciderActorID
+		}
+		if err := lockDecisionRoom(ctx, tx, roomID, humanTipLockKey); err != nil {
 			return CreateResult{}, err
 		}
 	}
@@ -296,7 +340,11 @@ func (s *Service) CreateDecision(
 	var pending CreateResult
 	switch {
 	case command.ConnectorWrite != nil:
-		pending, found, err = reusePendingConnectorWrite(ctx, tx, queries, authority.TenantID, authority.RoomID, author.ID, command.ConnectorWrite.Request.ActionDigest, command.AlterEgoTaskID)
+		pending, found, err = reusePendingConnectorWrite(
+			ctx, tx, queries, authority.TenantID, authority.RoomID, author.ID, decider.ID,
+			command.ConnectorWrite.Request.ConnectionID, command.ConnectorWrite.Request.ActionDigest,
+			command.ConnectorWrite.Request.SourceRoomID, command.AlterEgoTaskID,
+		)
 	case command.ConnectionAuth != nil:
 		pending, found, err = s.reusePendingConnectionAuth(ctx, tx, authority.TenantID, authority.RoomID, author.ID, decider.ID, *command.ConnectionAuth, command.AlterEgoTaskID)
 	case command.ProviderKey != nil:
@@ -305,13 +353,30 @@ func (s *Service) CreateDecision(
 		pending, found, err = reusePendingBrowserConnection(ctx, tx, authority.TenantID, authority.RoomID, author.ID, decider.ID, command.BrowserConnection.ComputerID, command.AlterEgoTaskID)
 	case command.ComputerPermission != nil:
 		pending, found, err = reusePendingComputerPermission(ctx, tx, authority.TenantID, authority.RoomID, author.ID, decider.ID, *command.ComputerPermission, command.AlterEgoTaskID)
+	case command.SearchKey != nil && isNonBlockingSearchKeyReason(command.SearchKey.Reason):
+		command.RunID, command.AlterEgoTaskID = "", ""
+		// Non-blocking tip cards are informational and must not inherit the
+		// caller's X-TeamHub-Run-Id claim or stamp messages.local_run_id.
+		ctx = messagecreation.WithRunClaim(ctx, "")
+		pending, found, err = skipNonBlockingSearchKeyTip(ctx, tx, authority.TenantID, authority.RoomID, author.ID, decider.ID)
 	case command.SearchKey != nil:
 		pending, found, err = reusePendingSearchKey(ctx, tx, queries, authority.TenantID, authority.RoomID, author.ID, decider.ID, command.AlterEgoTaskID, requestJSON, viewJSON)
+	case command.WebSiteAuth != nil:
+		pending, found, err = reusePendingWebSiteAuth(ctx, tx, authority.TenantID, authority.RoomID, author.ID, decider.ID, command.WebSiteAuth.SiteDomain, command.AlterEgoTaskID)
 	}
 	if err != nil {
 		return CreateResult{}, err
 	}
 	if found {
+		if command.ConnectorWrite != nil && idempotencyKey != "" {
+			// Record this operation ID against the reused card so a later retry
+			// after write_policy flips to always_allow still replays the card
+			// instead of direct-executing a duplicate call.
+			record := idempotency.Record{ResourceID: pending.MessageID, Status: http.StatusOK}
+			if err := idempotency.Save(ctx, tx, idempotency.AgentKey(author.ID, operation, idempotencyKey), requestHash, record); err != nil {
+				return CreateResult{}, err
+			}
+		}
 		return pending, tx.Commit(ctx)
 	}
 	content, err := messagecreation.Normalize([]messagecreation.Segment{
@@ -366,9 +431,9 @@ func (s *Service) CreateDecision(
 	}, nil
 }
 
-func decisionOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (string, error) {
+func decisionOfMessage(ctx context.Context, db store.DBTX, messageID string) (string, error) {
 	var id string
-	err := tx.QueryRow(ctx, `SELECT id FROM decisions WHERE message_id=$1`, messageID).Scan(&id)
+	err := db.QueryRow(ctx, `SELECT id FROM decisions WHERE message_id=$1`, messageID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrIdempotencyConflict
 	}
@@ -422,8 +487,8 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 	if utf8.RuneCountInString(command.Comment) > 10000 ||
 		kind != DecisionKindQuestion && len(command.Answers) > 0 ||
 		kind != DecisionKindConnectionAuth && command.ConnectionID != "" ||
-		kind != DecisionKindConnectorWrite && command.Remember ||
-		kind != DecisionKindRuntimePermission && command.ApprovalScope != "" ||
+		kind != DecisionKindConnectorWrite && kind != DecisionKindConnectionAuth && command.Remember ||
+		kind != DecisionKindRuntimePermission && kind != DecisionKindWebSiteAuth && command.ApprovalScope != "" ||
 		kind != DecisionKindProfileSetupSources && (len(command.Links) > 0 || len(command.AttachmentUploadIDs) > 0) {
 		return decisionAnswer{}, "", ErrInvalid
 	}
@@ -441,7 +506,7 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 			return decisionAnswer{}, "", err
 		}
 		return decisionAnswer{Decision: "submit", Comment: command.Comment, Answers: answers}, "answered", nil
-	case DecisionKindProfileSetupApps:
+	case DecisionKindProfileSetupApps, DecisionKindProfileSetupWebSearch:
 		if command.Decision != "connected" && command.Decision != "skipped" || command.Comment != "" {
 			return decisionAnswer{}, "", ErrInvalid
 		}
@@ -455,10 +520,11 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 	case DecisionKindConnectionAuth:
 		// The status is the authorization's, which apply works out.
 		if command.Decision != "approve" && command.Decision != "deny" || command.Comment != "" ||
-			(command.Decision == "approve") != (command.ConnectionID != "") || len(command.ConnectionID) > 128 {
+			(command.Decision == "approve") != (command.ConnectionID != "") || len(command.ConnectionID) > 128 ||
+			command.Decision == "deny" && command.Remember {
 			return decisionAnswer{}, "", ErrInvalid
 		}
-		return decisionAnswer{Decision: command.Decision, ConnectionID: command.ConnectionID}, "denied", nil
+		return decisionAnswer{Decision: command.Decision, ConnectionID: command.ConnectionID, Remember: command.Remember}, "denied", nil
 	case DecisionKindBrowserConnection:
 		// Connecting answers the card from the Computer confirmation path.
 		// From the card itself, the owner can decline once ("deny") or skip and
@@ -481,6 +547,24 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 			return decisionAnswer{}, "", ErrInvalid
 		}
 		return decisionAnswer{Decision: "deny"}, "denied", nil
+	case DecisionKindWebSiteAuth:
+		if command.Decision == "approve" {
+			if command.Comment != "" {
+				return decisionAnswer{}, "", ErrInvalid
+			}
+			scope := command.ApprovalScope
+			if scope == "" {
+				scope = "once"
+			}
+			if scope != "once" && scope != "always" {
+				return decisionAnswer{}, "", ErrInvalid
+			}
+			return decisionAnswer{Decision: "approve", ApprovalScope: scope}, "answered", nil
+		}
+		if command.Decision != "deny" || command.ApprovalScope != "" {
+			return decisionAnswer{}, "", ErrInvalid
+		}
+		return decisionAnswer{Decision: "deny", Comment: command.Comment}, "denied", nil
 	case DecisionKindRoomCreation:
 		if command.Decision == "approve" && command.Comment == "" {
 			return decisionAnswer{Decision: "approve"}, "succeeded", nil
@@ -680,11 +764,23 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 			}
 		}
 	case authority.Kind == DecisionKindConnectionAuth && answer.Decision == "approve":
-		if status, err = d.service.beginConnectionAuthorization(ctx, tx, authority, answer.ConnectionID, d.accountID); err != nil {
+		if status, err = d.service.beginConnectionAuthorization(ctx, tx, authority, answer.ConnectionID, d.accountID, answer.Remember); err != nil {
 			return decisionOutcome{}, err
 		}
 		if status == "authorizing" {
 			lifetime = connectionAuthorizationTTL.Seconds()
+		}
+	case authority.Kind == DecisionKindWebSiteAuth && answer.Decision == "approve":
+		clearExpiry = true
+		var stored webSiteAuthView
+		if err := json.Unmarshal(authority.View, &stored); err != nil || stored.SiteDomain == "" {
+			return decisionOutcome{}, ErrInvalid
+		}
+		if err := upsertWebSiteAuthorizationInTx(
+			ctx, tx, authority.TenantID, authority.DeciderActorID, authority.RequestedByActorID,
+			stored.SiteDomain, answer.ApprovalScope,
+		); err != nil {
+			return decisionOutcome{}, err
 		}
 	}
 	var expiresAt pgtype.Timestamptz
@@ -700,10 +796,14 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 		return decisionOutcome{}, jobs.InsertTx(ctx, tx, DecisionExpireArgs{DecisionID: d.id}, &river.InsertOpts{ScheduledAt: expiresAt.Time})
 	case authority.Kind == DecisionKindRoomCreation:
 		return d.roomCreationOutcome(ctx, tx, queries, answer)
-	case authority.Kind == DecisionKindProfileSetupApps || authority.Kind == DecisionKindProfileSetupSources:
+	case authority.Kind == DecisionKindProfileSetupApps || authority.Kind == DecisionKindProfileSetupWebSearch || authority.Kind == DecisionKindProfileSetupSources:
 		// An AnotherMe setup card answers with visible Messages, never a handoff.
 		messages, err := d.service.profileSetupOutcome(ctx, tx, queries, authority, answer, d.accountID, d.id)
 		return decisionOutcome{messages: messages}, err
+	case isNonBlockingSearchKeyTip(authority.Kind, authority.View):
+		// Non-blocking search_key tip cards update card state only and never
+		// wake or notify any Agent.
+		return decisionOutcome{}, nil
 	case decisionRuns(authority.Kind) || authority.AlterEgoTaskID != "":
 		// The run job runs the approved request, or hands the answer off to a
 		// delegated Task's AlterEgo.
@@ -910,6 +1010,13 @@ func handOffDecisionInTx(ctx context.Context, tx pgx.Tx, decisionID string) (Dec
 	if !decisionEnded(decision.Status) && (decision.Kind != DecisionKindRuntimePermission || decision.Status != "approved") {
 		return DecisionNotice{}, nil
 	}
+	if isNonBlockingSearchKeyTip(decision.Kind, decision.View) {
+		queries := store.New(tx)
+		if err := messagecreation.AdvanceCards(ctx, queries, decision.TenantID, decision.DeciderActorID, []string{decision.MessageID}); err != nil {
+			return DecisionNotice{}, err
+		}
+		return DecisionNotice{}, nil
+	}
 	notice.Text, err = decisionNoticeText(decisionID, decision)
 	if err != nil {
 		return DecisionNotice{}, err
@@ -936,8 +1043,9 @@ func decisionEnded(status string) bool {
 }
 
 type decisionStoredResult struct {
-	Outcome string          `json:"outcome"`
-	Data    json.RawMessage `json:"data,omitempty"`
+	Outcome     string          `json:"outcome"`
+	OutcomeCode string          `json:"outcome_code,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
 }
 
 // decisionNoticeText tells the requesting Agent how its decision ended; a
@@ -1008,7 +1116,13 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 		return computerPermissionNoticeText(decisionID, view, decision.Status), nil
 	case DecisionKindSearchKey:
 		return searchKeyNoticeText(decisionID, decision, answer, result)
-	case DecisionKindProfileSetupApps, DecisionKindProfileSetupSources, DecisionKindRoomCreation:
+	case DecisionKindWebSiteAuth:
+		var view webSiteAuthView
+		if err := json.Unmarshal(decision.View, &view); err != nil {
+			return "", err
+		}
+		return webSiteAuthNoticeText(decisionID, view, decision.Status, answer, decision.AlterEgoTaskID.Valid), nil
+	case DecisionKindProfileSetupApps, DecisionKindProfileSetupWebSearch, DecisionKindProfileSetupSources, DecisionKindRoomCreation:
 		return "", nil
 	default:
 		return "", fmt.Errorf("unsupported decision kind %q", decision.Kind)
@@ -1035,6 +1149,7 @@ type decisionCard struct {
 	Title         string          `json:"title"`
 	Status        string          `json:"status"`
 	Outcome       string          `json:"outcome,omitempty"`
+	OutcomeCode   string          `json:"outcome_code,omitempty"`
 	ExpiresAt     *time.Time      `json:"expires_at,omitempty"`
 	Answer        *decisionAnswer `json:"answer,omitempty"`
 	DecidedBy     *cardActor      `json:"decided_by,omitempty"`
@@ -1052,6 +1167,7 @@ type decisionCard struct {
 	RoomCreation       json.RawMessage `json:"room_creation,omitempty"`
 	ComputerPermission json.RawMessage `json:"computer_permission,omitempty"`
 	SearchKey          json.RawMessage `json:"search_key,omitempty"`
+	WebSiteAuth        json.RawMessage `json:"web_site_auth,omitempty"`
 }
 
 // encodeDecisionCard projects one decision card. decidedBy is the Human who
@@ -1092,7 +1208,7 @@ func encodeDecisionCard(
 		if card.RuntimePermission, err = runtimePermissionCardView(decision.ID, decision.View); err != nil {
 			return nil, err
 		}
-	case DecisionKindQuestion, DecisionKindProfileSetupApps, DecisionKindProfileSetupSources:
+	case DecisionKindQuestion, DecisionKindProfileSetupApps, DecisionKindProfileSetupWebSearch, DecisionKindProfileSetupSources:
 		var view openingView
 		if err := json.Unmarshal(decision.View, &view); err != nil {
 			return nil, err
@@ -1104,9 +1220,10 @@ func encodeDecisionCard(
 			}{view.Questions})
 		} else {
 			card.ProfileSetup, err = json.Marshal(struct {
-				Apps     []string `json:"apps,omitempty"`
-				MoreApps []string `json:"more_apps,omitempty"`
-			}{view.Apps, view.MoreApps})
+				Apps              []string `json:"apps,omitempty"`
+				MoreApps          []string `json:"more_apps,omitempty"`
+				WebSearchBackends []string `json:"web_search_backends,omitempty"`
+			}{view.Apps, view.MoreApps, view.WebSearchBackends})
 		}
 		if err != nil {
 			return nil, err
@@ -1146,6 +1263,15 @@ func encodeDecisionCard(
 		if card.SearchKey, err = searchKeyCardView(view); err != nil {
 			return nil, err
 		}
+	case DecisionKindWebSiteAuth:
+		var view webSiteAuthView
+		if err := json.Unmarshal(decision.View, &view); err != nil {
+			return nil, err
+		}
+		card.Title = view.Prompt
+		if card.WebSiteAuth, err = webSiteAuthCardView(view); err != nil {
+			return nil, err
+		}
 	default:
 		return nil, fmt.Errorf("unsupported decision kind %q", decision.Kind)
 	}
@@ -1155,6 +1281,7 @@ func encodeDecisionCard(
 			return nil, err
 		}
 		card.Outcome = result.Outcome
+		card.OutcomeCode = result.OutcomeCode
 	}
 	if len(decision.Answer) > 0 {
 		card.Answer = &decisionAnswer{}

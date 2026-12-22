@@ -38,6 +38,7 @@ import {
 } from "./system-permissions.js";
 import { DEFAULT_FEED_URL } from "./update-manifest.js";
 import {
+  checkDesktopUpdates,
   installDesktopUpdate,
   mergeDesktopUpdateState,
   shellUpdateView,
@@ -295,6 +296,7 @@ export class DesktopIpcModule implements Module {
         serverUrl: config.serverUrl ?? "",
         displayName: config.displayName ?? this.#defaultDisplayName,
         preventSleep: power.alwaysOn(),
+        closedLid: power.closedLid,
       };
     };
     const handle = (
@@ -427,6 +429,11 @@ export class DesktopIpcModule implements Module {
       const cfg = ctx.config.get();
       const current = await bundleStore?.readCurrent();
       const notice = orchestrator?.rollbackNotice();
+      const completed = orchestrator?.completedUpdate?.();
+      const showCompleted =
+        completed && cfg.lastSeenChangelogVersion !== completed.version
+          ? completed
+          : undefined;
       const shellVersion = this.#shellVersion ?? app.getVersion();
       return {
         shellVersion,
@@ -435,6 +442,7 @@ export class DesktopIpcModule implements Module {
         ...(cfg.lastSeenChangelogVersion
           ? { lastSeenChangelogVersion: cfg.lastSeenChangelogVersion }
           : {}),
+        ...(showCompleted ? { completedUpdate: showCompleted } : {}),
         ...(notice ? { rollbackNotice: notice } : {}),
       };
     };
@@ -444,12 +452,17 @@ export class DesktopIpcModule implements Module {
       await installDesktopUpdate({ updater, orchestrator, bundleUpdater });
     });
     handle(IPC.updateCheck, async () => {
-      await Promise.all([updater.check(), bundleUpdater?.check()]);
+      await checkDesktopUpdates({ updater, bundleUpdater });
+      await orchestrator?.waitForStaging?.();
     });
     handle(IPC.updateInfo, () => versionInfo());
     handle(IPC.updateSetChannel, async (channel) => {
       const parsed = channelInput.parse(channel);
+      const previous = ctx.config.get().updateChannel ?? "stable";
       ctx.config.update({ updateChannel: parsed });
+      if (parsed !== previous) {
+        ctx.bus.emit("update.channel_changed", parsed);
+      }
       void bundleUpdater?.check();
       return versionInfo();
     });
@@ -470,6 +483,7 @@ export class DesktopIpcModule implements Module {
     handle(IPC.updateMarkChangelogSeen, async (version) => {
       const parsed = changelogVersionInput.parse(version);
       ctx.config.update({ lastSeenChangelogVersion: parsed });
+      orchestrator?.dismissCompletedUpdate?.(parsed);
       return versionInfo();
     });
 

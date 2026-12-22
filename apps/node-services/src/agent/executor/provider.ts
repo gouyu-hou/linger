@@ -220,7 +220,7 @@ interface QueuedRuntimeStage {
 export type PreStartStatus =
   | Extract<RunEvent, { type: "status.changed" }>
   | QueuedRuntimeStage;
-export type RunActivityStage = "loading_local_model";
+export type RunActivityStage = "loading_local_model" | "yielded";
 export type RunActivityKind =
   | "command"
   | "tool"
@@ -248,12 +248,20 @@ export interface RunActivityContentBlock {
   label?: string;
 }
 
+export interface RunActivityProgress {
+  done?: number;
+  total?: number;
+  cached?: number;
+  percent?: number;
+}
+
 export type RunEvent =
   | { type: "run.started" }
   | {
       type: "status.changed";
       status: RunActivityStatus | "queued";
       stage?: RunActivityStage;
+      queueAhead?: number;
       title?: string;
     }
   | {
@@ -267,11 +275,13 @@ export type RunEvent =
       kind: RunActivityKind;
       title: string;
       content?: readonly RunActivityContentBlock[];
+      progress?: RunActivityProgress;
     }
   | {
       type: "activity.updated";
       activityId: string;
       detail: string;
+      progress?: RunActivityProgress;
     }
   | {
       type: "activity.finished";
@@ -388,11 +398,15 @@ export interface AgentRun {
   /** Unix ms the Computer handed the turn to the model; absent when unreported. */
   readonly dispatchedAtUnixMs?: number;
   wait(): Promise<RunResult>;
-  cancel(): void;
+  cancel(reason?: "user_stop"): void;
 }
 
 export interface ProviderSessionOptions extends SessionSpec {
   resources: ProviderResourceBundle;
+}
+
+export interface ProviderPresencePrepareOptions {
+  readonly warmPrefix?: boolean;
 }
 
 export interface AgentProvider {
@@ -414,12 +428,16 @@ export interface AgentProvider {
     session: RuntimeSession,
     options: { readonly acceptedInputSinceMs: number },
   ): void;
+
   /**
    * Advisory and never throws: after a Room-presence activation without input,
    * start the Provider process early so the first Run adopts it. Every call is
    * an independent hint; the Runtime keeps a prepared process like a parked one.
    */
-  prepareForPresence?(session: RuntimeSession): void;
+  prepareForPresence?(
+    session: RuntimeSession,
+    options?: ProviderPresencePrepareOptions,
+  ): void;
 
   /** Replaces the exact filesystem roots authorized for the next Run. */
   replaceSessionFilesystemAccess?(

@@ -33,7 +33,9 @@ import zlib, { createZstdCompress } from "node:zlib";
 
 import {
   BUNDLE_IDS,
+  LOCALMODELS_BUNDLE_IDS,
   PLATFORM_TARGETS,
+  matchesPrevExternalBundle,
   planBundleBuilds,
   resolveDbSchemaEpoch,
 } from "./compute-bundle-inputs.mjs";
@@ -361,6 +363,62 @@ export function reconcileBuiltArtifactsWithPrevManifest(
 }
 
 /**
+ * Converts a Schema 2 desktop `manifest.json` into the Schema 3
+ * `app-manifest.json` `shell` section with flat release download URLs so a
+ * single signed `app-manifest.json` drives both full shell upgrades and 2+1
+ * incremental bundle updates from the same unified GitHub Release.
+ */
+export function buildShellSectionFromManifestV2(
+  manifestV2,
+  baseUrl,
+  mirrorBaseUrls = [],
+) {
+  if (
+    !manifestV2 ||
+    manifestV2.schema !== 2 ||
+    typeof manifestV2.version !== "string" ||
+    !manifestV2.packages ||
+    typeof manifestV2.packages !== "object"
+  ) {
+    throw new Error(
+      "buildShellSectionFromManifestV2 requires a valid Schema 2 manifest.json",
+    );
+  }
+  if (!baseUrl || !/^https:\/\//i.test(baseUrl)) {
+    throw new Error(
+      "buildShellSectionFromManifestV2 requires an explicit https:// baseUrl",
+    );
+  }
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const normalizedMirrors = mirrorBaseUrls
+    .filter(Boolean)
+    .map((m) => m.replace(/\/+$/, ""));
+  const packages = {};
+  for (const [target, pkg] of Object.entries(manifestV2.packages)) {
+    if (
+      !pkg ||
+      typeof pkg.file !== "string" ||
+      typeof pkg.sha256 !== "string" ||
+      typeof pkg.size !== "number"
+    ) {
+      throw new Error(`Invalid Schema 2 shell package entry for ${target}`);
+    }
+    const mirrors = normalizedMirrors.map((m) => `${m}/${pkg.file}`);
+    packages[target] = {
+      file: pkg.file,
+      url: `${normalizedBase}/${pkg.file}`,
+      ...(mirrors.length > 0 ? { mirrors } : {}),
+      sha256: pkg.sha256,
+      size: pkg.size,
+    };
+  }
+  return {
+    version: manifestV2.version,
+    packages,
+  };
+}
+
+/**
  * Assembles a Schema 3 `app-manifest.json` from newly built artifacts and
  * inherited entries from `plan` (and optionally deduplicates newly built
  * artifacts against `prevManifest` by deterministic `.tar.zst` SHA-256).
@@ -474,6 +532,37 @@ export function assembleManifestV3({
     }
   }
 
+  for (const bundleId of LOCALMODELS_BUNDLE_IDS) {
+    const entry = plan.bundles?.[bundleId];
+    if (!entry) continue;
+
+    if (entry.action === "REUSED" && entry.inherited) {
+      bundles[bundleId] = structuredClone(entry.inherited);
+      continue;
+    }
+
+    const prevEntry = prevManifest?.bundles?.[bundleId];
+    if (matchesPrevExternalBundle(entry, prevEntry)) {
+      bundles[bundleId] = structuredClone(prevEntry);
+      continue;
+    }
+
+    if (!entry.targets || Object.keys(entry.targets).length === 0) {
+      throw new Error(
+        `External bundle ${bundleId} is missing resolved target artifacts in plan`,
+      );
+    }
+
+    bundles[bundleId] = {
+      arch: "per-target",
+      originAppVersion: appVersion,
+      inputHash: entry.inputHash,
+      ...(entry.version ? { version: entry.version } : {}),
+      ...(entry.cliContract ? { cliContract: entry.cliContract } : {}),
+      targets: structuredClone(entry.targets),
+    };
+  }
+
   return {
     schema: 3,
     channel,
@@ -517,6 +606,7 @@ export function summarizeManifestRelease({
   const changedBundles = [];
   const inheritedBundles = [];
   const filesToUpload = [];
+  const externalBundles = [];
 
   for (const bundleId of BUNDLE_IDS) {
     const entry = plan.bundles[bundleId];
@@ -558,6 +648,33 @@ export function summarizeManifestRelease({
     }
   }
 
+  for (const bundleId of LOCALMODELS_BUNDLE_IDS) {
+    const entry = plan.bundles?.[bundleId];
+    const manifestEntry = manifest.bundles?.[bundleId];
+    if (!entry || !manifestEntry) continue;
+    const inherited =
+      (entry.action === "REUSED" && Boolean(entry.inherited)) ||
+      matchesPrevExternalBundle(entry, prevManifest?.bundles?.[bundleId]);
+    if (inherited) {
+      inheritedBundles.push(bundleId);
+    } else {
+      changedBundles.push(bundleId);
+    }
+    const targetEntries = Object.values(manifestEntry.targets ?? {});
+    externalBundles.push({
+      bundleId,
+      status: inherited ? "inherited" : "changed",
+      originAppVersion: manifestEntry.originAppVersion,
+      ...(manifestEntry.version ? { version: manifestEntry.version } : {}),
+      targets: Object.keys(manifestEntry.targets ?? {}),
+      maxSize: targetEntries.reduce(
+        (max, art) =>
+          typeof art?.size === "number" && art.size > max ? art.size : max,
+        0,
+      ),
+    });
+  }
+
   return {
     appVersion: manifest.appVersion,
     channel: manifest.channel,
@@ -565,6 +682,7 @@ export function summarizeManifestRelease({
     changedBundles,
     inheritedBundles,
     filesToUpload,
+    ...(externalBundles.length > 0 ? { externalBundles } : {}),
   };
 }
 
@@ -658,6 +776,7 @@ if (
     const plan = planBundleBuilds(repoRoot, {
       ref: flag("--ref") ?? "HEAD",
       useFs: args.includes("--fs"),
+      distributionsFromFs: args.includes("--distributions-from-fs"),
       targets,
       prevManifest,
     });
@@ -757,6 +876,15 @@ if (
       percent: Number(flag("--rollout-percent") ?? "100"),
       ...(urgent ? { urgent: true } : {}),
     };
+    const mirrorBaseUrls = (flag("--mirrors") ?? "").split(",").filter(Boolean);
+    const shellManifestFile = flag("--shell-manifest");
+    const shell = shellManifestFile
+      ? buildShellSectionFromManifestV2(
+          JSON.parse(await readFile(path.resolve(shellManifestFile), "utf8")),
+          baseUrl,
+          mirrorBaseUrls,
+        )
+      : undefined;
     const manifest = assembleManifestV3({
       appVersion: version,
       channel: flag("--channel") ?? "stable",
@@ -778,12 +906,13 @@ if (
             : resolveDbSchemaEpoch(repoRoot),
         rollbackSafe: flag("--rollback-safe") !== "false",
       },
+      ...(shell ? { shell } : {}),
       plan,
       builtArtifacts,
       prevManifest,
       baseUrl,
       urlLayout: flag("--url-layout") ?? "nested",
-      mirrorBaseUrls: (flag("--mirrors") ?? "").split(",").filter(Boolean),
+      mirrorBaseUrls,
     });
     const signKeyPath = flag("--sign-key");
     const privateKeyPem = signKeyPath
@@ -799,6 +928,19 @@ if (
         /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(
           src,
         )?.[0] ?? null;
+      if (!expectedPublicKeyPem) {
+        const sharedSrc = await readFile(
+          path.join(
+            repoRoot,
+            "packages/local-installation/src/desktop-app-manifest.ts",
+          ),
+          "utf8",
+        );
+        expectedPublicKeyPem =
+          /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(
+            sharedSrc,
+          )?.[0] ?? null;
+      }
     }
     const written = await writeSignedManifestV3(outDir, manifest, {
       privateKeyPem,

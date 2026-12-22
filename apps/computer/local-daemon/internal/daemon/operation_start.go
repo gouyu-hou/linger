@@ -71,6 +71,11 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	if viewErr != nil {
 		return d.finishContextViewFailure(ctx, stream, command, viewErr)
 	}
+	// Cancel any speculative Layer-2 Room warm-up and read-only parkedOnly
+	// compose prepares as soon as a real Operation enters admission so the local
+	// inference engine is immediately free and starts never wait on compose resolves.
+	d.cancelRoomPrefixWarmup()
+	d.cancelProviderPrepares(providerPrepareParkedOnly, "operation_start")
 	resolveStartedAt := time.Now()
 	spec, err := d.operationResolver.Resolve(ctx, command, command.Payload)
 	resolveMs := time.Since(resolveStartedAt).Milliseconds()
@@ -81,10 +86,10 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	if !d.runtimeEnabled(spec.Provider) {
 		return d.finishFailure(ctx, stream, command, operationCodeRuntimeNotEnabled, "Runtime is not enabled on this Computer")
 	}
-	operationCtx, cancelOperation := context.WithCancel(ctx)
+	operationCtx, cancelOperation := context.WithCancelCause(ctx)
 	prepared := d.takePreparedOperation(command.OperationID)
-	cancel := func() {
-		cancelOperation()
+	cancel := func(cause error) {
+		cancelOperation(cause)
 		if prepared != nil {
 			prepared.cancelFrom("operation_lifecycle")
 		}
@@ -100,7 +105,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		}
 		if err := lingercontext.PrepareRunCLI(spec.WorkingDirectory, command.TenantID, command.AgentID,
 			credentials, command.Payload); err != nil {
-			cancel()
+			cancel(nil)
 			d.discardPreparedOperationAsync(prepared, "cli_run_context_failure")
 			return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, err.Error())
 		}
@@ -109,7 +114,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	accepted, err := d.ledger.Append(ctx, identity, operationAcceptedEvent(command))
 	acceptedAppendMs := time.Since(acceptedAppendStartedAt).Milliseconds()
 	if err != nil {
-		cancel()
+		cancel(nil)
 		d.discardPreparedOperationAsync(prepared, "admission_failure")
 		return err
 	}
@@ -122,6 +127,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	d.activeMu.Lock()
 	d.activeOperations[command.OperationID] = active
 	d.activeMu.Unlock()
+	d.cancelRoomPrefixWarmup()
 	slog.Info("runner.operation.accepted", "operation_id", command.OperationID, "command_id", command.CommandID,
 		"runner_id", command.RunnerID, "agent_id", command.AgentID, "kind", command.OperationKind,
 		"accepted_at_unix_ms", time.Now().UnixMilli())
@@ -145,11 +151,12 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	// already-accepted Operation.
 	modelGatewayUnavailable := d.modelGatewayUnavailable.Load()
 	spec.SupportsPrestartRuntimeStages = d.prestartRuntimeStages.Load()
+	spec.SupportsActivityProgress = d.activityProgress.Load()
 	operationBackgroundWait := d.operationBackgroundWait.Load()
 	d.operationWG.Add(1)
 	go func() {
 		defer d.operationWG.Done()
-		d.startAcceptedOperation(operationCtx, command, spec, prepared, acceptedRevision, modelGatewayUnavailable, operationBackgroundWait, emitEvent, cancel)
+		d.startAcceptedOperation(operationCtx, command, spec, prepared, acceptedRevision, modelGatewayUnavailable, operationBackgroundWait, emitEvent)
 	}()
 	return acceptanceSendErr
 }

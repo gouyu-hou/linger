@@ -1633,6 +1633,93 @@ describe("LocalServerModule", () => {
     await f.host.stop("quit");
   });
 
+  it("defers preloadAuthenticated until after awaitAgents finishes and skips it when awaitAgents fails", async () => {
+    let releaseRooms!: () => void;
+    let roomsReached!: () => void;
+    const roomsRequested = new Promise<void>((resolve) => {
+      roomsReached = resolve;
+    });
+    const roomsGate = new Promise<void>((resolve) => {
+      releaseRooms = resolve;
+    });
+    const order: string[] = [];
+    const server = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v0/me")
+        return Response.json({ actors: [{ kind: "human", tenant_id: "t1" }] });
+      if (url.pathname === "/v0/tenants/t1/another-me")
+        return Response.json({ agent_actor_id: "actor_anotherme_1" });
+      if (url.pathname === "/v0/tenants/t1/rooms") {
+        roomsReached();
+        await roomsGate;
+        order.push("awaitAgents");
+        return Response.json({ items: [{ name: "Getting Started" }] });
+      }
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+    const f = fixture(
+      (home) => ({
+        ...withCheckout(home),
+        fetch: server,
+        sessionCookie: async () => "session=s",
+      }),
+      {},
+      checkout,
+    );
+    f.enroll.mockImplementation(async () => {
+      order.push("enroll");
+    });
+    f.preloadAuthenticated.mockImplementation(() => {
+      order.push("preloadAuthenticated");
+    });
+    await f.host.start();
+    try {
+      const installing = f.module.begin();
+      await roomsRequested;
+      // Enrollment finished and awaitAgents is actively polling, but the
+      // hidden window must not preload before agents and starter rooms exist.
+      expect(f.enroll).toHaveBeenCalledOnce();
+      expect(f.preloadAuthenticated).not.toHaveBeenCalled();
+
+      releaseRooms();
+      await installing;
+
+      expect(f.module.status().phase).toBe("ready");
+      expect(f.preloadAuthenticated).toHaveBeenCalledExactlyOnceWith(
+        "http://localhost:3000",
+      );
+      expect(order).toEqual(["enroll", "awaitAgents", "preloadAuthenticated"]);
+    } finally {
+      await f.host.stop("quit");
+    }
+
+    const failingServer = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v0/me")
+        return Response.json({ actors: [{ kind: "human", tenant_id: "t1" }] });
+      if (url.pathname === "/v0/tenants/t1/another-me")
+        return Response.json({});
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+    const failed = fixture(
+      (home) => ({
+        ...withCheckout(home),
+        fetch: failingServer,
+        sessionCookie: async () => "session=s",
+        agentsTimeoutMs: 0,
+      }),
+      {},
+      checkout,
+    );
+    await failed.host.start();
+    try {
+      await expect(failed.module.begin()).rejects.toThrow();
+      expect(failed.preloadAuthenticated).not.toHaveBeenCalled();
+    } finally {
+      await failed.host.stop("quit");
+    }
+  });
+
   it("says what the server is missing when the Another Me never comes", async () => {
     const server = (async (input: string | URL | Request) => {
       const url = new URL(String(input));
@@ -13479,6 +13566,61 @@ describe("LocalServerModule setup sources", () => {
     expect(sanitized?.engine).toBeUndefined();
     expect(sanitized?.bestForTier).toBeUndefined();
     expect(sanitized?.quantFidelity).toBeUndefined();
+  });
+
+  it("preserves unavailableCode and memoryKind on unfitting options and strips unknown or stale values", () => {
+    const base = {
+      name: "Model",
+      quant: "Q4_K_M",
+      downloadBytes: 1,
+      memoryBytes: 1,
+    };
+    const rows = setupModelOptions([
+      {
+        ...base,
+        library: "vram:Q4_K_M",
+        fits: false,
+        tooLarge: true,
+        unavailableCode: "MEMORY_INSUFFICIENT",
+        memoryKind: "vram",
+      },
+      {
+        ...base,
+        library: "igpu:Q4_K_M",
+        fits: false,
+        tooLarge: true,
+        unavailableCode: "GPU_UNSUPPORTED",
+      },
+      {
+        ...base,
+        library: "unknown:Q4_K_M",
+        fits: false,
+        tooLarge: true,
+        unavailableCode: "FUTURE_CODE",
+        memoryKind: "hbm",
+      },
+      {
+        ...base,
+        library: "stale-fitting:Q4_K_M",
+        fits: true,
+        unavailableCode: "MEMORY_INSUFFICIENT",
+        memoryKind: "vram",
+      },
+    ]);
+    expect(rows[0]).toMatchObject({
+      library: "vram:Q4_K_M",
+      unavailableCode: "MEMORY_INSUFFICIENT",
+      memoryKind: "vram",
+    });
+    expect(rows[1]).toMatchObject({
+      library: "igpu:Q4_K_M",
+      unavailableCode: "GPU_UNSUPPORTED",
+    });
+    expect(rows[1]?.memoryKind).toBeUndefined();
+    expect(rows[2]?.unavailableCode).toBeUndefined();
+    expect(rows[2]?.memoryKind).toBeUndefined();
+    expect(rows[3]?.unavailableCode).toBeUndefined();
+    expect(rows[3]?.memoryKind).toBeUndefined();
   });
 
   it("lists the kit's models, prices a pick and installs exactly that model", async () => {

@@ -294,6 +294,7 @@ describe("voice-live-llm-http", () => {
     const args = callSpy.mock.calls[0]?.[0];
     expect(args.kind).toBe("voice_live");
     expect(args.effort).toBe("none");
+    expect(args.timeoutMs).toBe(45_000);
     expect(args.anotherMe).toEqual({
       tenantId: "tenant_1",
       agentActorId: "agent_1",
@@ -669,6 +670,7 @@ describe("voice-live-llm-http", () => {
       });
       const body = await res.text();
       expect(exhaustedSpy).toHaveBeenCalledTimes(1);
+      expect(exhaustedSpy.mock.calls[0]?.[0].timeoutMs).toBe(6_000);
       expect(body).toContain("event: error");
       expect(body).toContain('"code":"invalid_output"');
     } finally {
@@ -849,6 +851,42 @@ describe("voice-live-llm-http", () => {
       "  params: account: Optional connected account address; goal: Target goal.",
     );
   });
+
+  it.each([true, false])(
+    "does not retry after the worker already recovered (tools=%s)",
+    async (withTools) => {
+      const invoke = vi
+        .fn()
+        .mockRejectedValue(new ModelCallError("failed", "Unavailable"));
+      const app = createApp({
+        call: invoke,
+        text: invoke,
+      } as unknown as ModelCall);
+      const response = await app.request(VOICE_LIVE_LLM_STREAM_PATH, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tenant_id: "tenant_1",
+          owner_actor_id: "actor_1",
+          turn_key: "turn_6",
+          instructions: "Speak briefly.",
+          input: "USER: Hello",
+          tools: withTools
+            ? [
+                {
+                  name: "search_mail",
+                  description: "Find mail.",
+                  parameters: { type: "object" },
+                },
+              ]
+            : [],
+          allow_retry: false,
+        }),
+      });
+      expect(await response.text()).toContain('"code":"failed"');
+      expect(invoke).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("emits session_stale on resident delta turn transient failure before output and retries stateless once", async () => {
     const calls: {

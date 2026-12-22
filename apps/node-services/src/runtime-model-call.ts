@@ -1,7 +1,10 @@
 import type { ModelLease } from "./model-tasks.js";
 import { Ajv, type ValidateFunction } from "ajv";
 import { isRecord, sleep } from "@linger/service-kit";
-import { findRuntimeModelMatch } from "@linger/service-kit/local-pi-model";
+import {
+  findRuntimeModelMatch,
+  managedPiModelSource,
+} from "@linger/service-kit/local-pi-model";
 import { sha256Hex, type JsonLogger } from "@linger/service-kit/node";
 import type {
   ModelInvoke,
@@ -176,6 +179,9 @@ export interface ModelChainTextRequest extends ModelPrompt {
 
 export interface ModelChainCallRequest
   extends ModelChainTextRequest, ModelOutputSpec {
+  /** Set false when the chain handles invalid answers itself. Transient
+   * failures still use the kind's retry policy. */
+  readonly retryInvalidOutput?: boolean;
   /** As on ModelCallRequest: the chain's calls that name one session
    * continue one Runtime thread, so each sends only what is new. */
   readonly sessionKey?: string;
@@ -282,6 +288,7 @@ export type ModelCallErrorKind =
   | "failed";
 
 export type ModelCallRuntimeOutcome =
+  | "context_too_long"
   | "runtime_unavailable"
   | "auth_required"
   | "runtime_incompatible"
@@ -302,7 +309,7 @@ export class ModelCallError extends Error {
   readonly statefulSession?: boolean;
   /** Live retained resident session instance ID when statefulSession is true. */
   readonly sessionInstanceId?: string;
-  /** The Daemon's structured outcome when kind is runtime_unavailable. */
+  /** The Daemon's structured outcome when the error kind alone is ambiguous. */
   readonly runtimeOutcome?: ModelCallRuntimeOutcome;
   /** The Daemon stopped the call because its connection closed, it began
    * shutting down, or the caller cancelled it; the Runtime did not fail. */
@@ -497,6 +504,7 @@ const silentLogger: Pick<JsonLogger, "log"> = { log: () => undefined };
 const RESULT_TTL_MS = 60 * 60_000;
 /** Pause before another attempt after a timeout or a failed attempt. */
 const RETRY_DELAY_MS = 5_000;
+const LOCAL_RETRY_DELAY_MS = 300;
 /** Background availability circuit breaker bounds per (computerId, runtimeType).
  * Interactive calls bypass this gate so background failures never starve them. */
 const BACKGROUND_BREAKER_THRESHOLD = 2;
@@ -597,6 +605,7 @@ interface CallRequest {
   readonly timeoutMs?: number;
   readonly maxOutputChars?: number;
   readonly schemaName?: string;
+  readonly retryInvalidOutput?: boolean;
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly normalize?: ModelOutputSpec["normalize"];
   readonly formatSchemaError?: ModelOutputSpec["formatSchemaError"];
@@ -680,6 +689,8 @@ interface Entry {
   /** Where the latest attempt ran; absent when it never reached the
    * Runtime, such as while the background backoff holds it back. */
   placement?: ModelPlacement;
+  /** Only a transient failure from a managed local Pi model retries early. */
+  fastRetry?: boolean;
 }
 
 function targetOf(request: ModelTarget): ModelTarget {
@@ -743,6 +754,7 @@ function callId(call: CallRequest): string {
         file.path,
         sha256Hex(file.content_base64),
       ]),
+      ...(call.retryInvalidOutput === false ? [false] : []),
     ]),
   );
   return sha256Hex(JSON.stringify([call.target, call.key, content]));
@@ -1073,6 +1085,7 @@ async function invokeAttempt(
   const { call } = entry;
   const signal = entry.controller.signal;
   entry.placement = undefined;
+  entry.fastRetry = false;
   const { placement, key } = await resolvePlacement(state, call.target, signal);
   const resolved = resolveTarget(state.options.gateway, placement);
   const runtimeType = entry.chain?.runtimeType ?? resolved.runtimeType;
@@ -1211,6 +1224,11 @@ async function invokeAttempt(
       ...(outcome?.usage === undefined ? {} : { usage: outcome.usage }),
     });
   }
+  // Classify the wire outcome before rate limits and cancellations map to "failed".
+  entry.fastRetry =
+    (outcome.outcome === "timed_out" || outcome.outcome === "failed") &&
+    runtimeType === "pi" &&
+    managedPiModelSource(targetModel?.id ?? wireModel) === "local";
   const failure = outcomeFailure(outcome);
   if (outcome.outcome === "completed") {
     state.backgroundBreakers.delete(breakerKey);
@@ -1352,7 +1370,7 @@ async function executeCall(
           ...(statefulSession ? { statefulSession: true } : {}),
           ...(sessionInstanceId ? { sessionInstanceId } : {}),
         };
-      if (attempt >= attempts)
+      if (attempt >= attempts || call.retryInvalidOutput === false)
         throw new ModelCallError(
           "invalid_output",
           `Model output for ${call.schemaName} was rejected: ${problem}`,
@@ -1370,9 +1388,17 @@ async function executeCall(
       if (!(error instanceof ModelCallError)) throw error;
       // It queues again at once behind the work it yielded to.
       if (error.kind === "yielded") continue;
-      if (!retryableKinds.has(error.kind) || attempt >= attempts) throw error;
+      if (
+        !retryableKinds.has(error.kind) ||
+        attempt >= attempts ||
+        (error.kind === "invalid_output" && call.retryInvalidOutput === false)
+      )
+        throw error;
       attempt += 1;
-      await sleep(RETRY_DELAY_MS, signal);
+      await sleep(
+        entry.fastRetry ? LOCAL_RETRY_DELAY_MS : RETRY_DELAY_MS,
+        signal,
+      );
     }
   }
 }
@@ -1718,7 +1744,10 @@ async function runModelChain<T>(
       call: async ({ step: name, ...call }) =>
         answer.structured(
           await step(
-            (key) => structuredCall({ ...call, ...inChain, key }),
+            (key) => ({
+              ...structuredCall({ ...call, ...inChain, key }),
+              retryInvalidOutput: call.retryInvalidOutput,
+            }),
             name,
           ),
         ),
@@ -1794,6 +1823,7 @@ function outcomeFailure(
       return new ModelCallError(
         "invalid_request",
         `Model invocation prompt exceeded the model context window${reason}`,
+        { runtimeOutcome: outcome.outcome },
       );
     case "timed_out":
       return new ModelCallError(

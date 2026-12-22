@@ -1,6 +1,7 @@
 import type { Context, Hono } from "hono";
 import { isRecord } from "@linger/service-kit";
 import type { paths as NodeServicesInternalPaths } from "@linger/wire-contracts/node-services-internal/types";
+import { modelCallPolicies } from "../../../model-tasks.js";
 import {
   ModelCallError,
   type ModelCall,
@@ -25,7 +26,6 @@ export {
 export const VOICE_LIVE_LLM_STREAM_PATH: keyof NodeServicesInternalPaths =
   "/internal/v1/voice/live-llm/stream";
 const VOICE_LIVE_LLM_MAX_BODY_BYTES = 2 * 1024 * 1024;
-const VOICE_LIVE_LLM_DEFAULT_TIMEOUT_MS = 25_000;
 const VOICE_LIVE_LLM_MAX_TIMEOUT_MS = 60_000;
 const VOICE_LIVE_RETRY_MIN_REMAINING_MS = 2_000;
 
@@ -34,7 +34,7 @@ interface PreOutputRetryParams {
   readonly allowInvalidOutput: boolean;
   readonly emittedAnyOutput: boolean;
   readonly aborted: boolean;
-  readonly warmup: boolean;
+  readonly retryAllowed: boolean;
   readonly expectedSessionInstanceId?: string;
   readonly remainingBudgetMs: number;
 }
@@ -54,7 +54,7 @@ function resolvePreOutputRetryDecision(
   if (
     !(params.error instanceof ModelCallError) ||
     params.error.canceled === true ||
-    params.warmup ||
+    !params.retryAllowed ||
     params.emittedAnyOutput ||
     params.aborted ||
     params.remainingBudgetMs < VOICE_LIVE_RETRY_MIN_REMAINING_MS
@@ -104,6 +104,7 @@ export interface VoiceLiveLlmStreamRequest {
   readonly tools: readonly VoiceLiveLlmToolDef[];
   readonly timeoutMs: number;
   readonly warmup?: boolean;
+  readonly allowRetry?: boolean;
 }
 
 export function buildVoiceLiveTurnOutputSchema(
@@ -200,7 +201,7 @@ export function parseVoiceLiveLlmRequest(
   }
   const timeoutMs =
     body.timeout_ms === undefined
-      ? VOICE_LIVE_LLM_DEFAULT_TIMEOUT_MS
+      ? modelCallPolicies.voice_live.timeoutMs
       : Number.isInteger(body.timeout_ms) &&
           (body.timeout_ms as number) >= 1_000 &&
           (body.timeout_ms as number) <= VOICE_LIVE_LLM_MAX_TIMEOUT_MS
@@ -212,6 +213,9 @@ export function parseVoiceLiveLlmRequest(
     return undefined;
   }
   const warmup = body.warmup;
+  if (body.allow_retry !== undefined && typeof body.allow_retry !== "boolean") {
+    return undefined;
+  }
 
   const tools: VoiceLiveLlmToolDef[] = [];
   if (body.tools !== undefined) {
@@ -245,6 +249,7 @@ export function parseVoiceLiveLlmRequest(
     tools,
     timeoutMs,
     ...(warmup !== undefined ? { warmup } : {}),
+    ...(body.allow_retry !== undefined ? { allowRetry: body.allow_retry } : {}),
   };
 }
 
@@ -634,7 +639,7 @@ async function streamStructuredLiveTurn(
       allowInvalidOutput: true,
       emittedAnyOutput: emittedAnyDelta,
       aborted: signal.aborted,
-      warmup: parsed.warmup === true,
+      retryAllowed: !parsed.warmup && parsed.allowRetry !== false,
       ...(parsed.expectedSessionInstanceId
         ? {
             expectedSessionInstanceId: parsed.expectedSessionInstanceId,
@@ -765,7 +770,7 @@ async function streamTextLiveTurn(
       allowInvalidOutput: false,
       emittedAnyOutput: streamedText.length > 0,
       aborted: signal.aborted,
-      warmup: parsed.warmup === true,
+      retryAllowed: !parsed.warmup && parsed.allowRetry !== false,
       ...(parsed.expectedSessionInstanceId
         ? {
             expectedSessionInstanceId: parsed.expectedSessionInstanceId,

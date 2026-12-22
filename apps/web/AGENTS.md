@@ -22,7 +22,11 @@ during an active Run. The Dock prioritizes human input,
 remote review, and recovery before provider waits or typing. The Sidebar shows
 live phases at the frontier and omits successful response and review phases
 from history. Parallel tools share a frontier row that follows the most recently
-started tool still running and shows the number still running. Unsuccessful outcomes each
+started tool still running and shows the number still running. The left Room
+navigation spinner (`useRoomActivity`) reflects both active Meta Runs and
+visible running background Tasks, refreshing on `work_item.changed` Room
+Events, `room` / `room-run-status` SSE hints, and background-task cancellation
+without issuing extra `background-tasks` requests for idle Rooms. Unsuccessful outcomes each
 get a visible row. The frontier stays mounted without shimmer between clean
 tool completions and the next call, until a narrative beat or Run stop.
 
@@ -39,7 +43,7 @@ tool completions and the next call, until a narrative beat or Run stop.
   parent messages so inputs and running scripts survive a switch. Use the
   semantic tokens in `visual-theme.css` for both themes and `useTheme()` for
   components that require an explicit light or dark mode.
-- `src/features/desktop-update`: lazy-loaded v12 bottom-left porcelain update orb and centered luminous porcelain macOS-style single-version Software Update sheet (plus `openDesktopUpdatePanel()` / `linger:open-desktop-update-panel` bridge for `AccountMenu`). Mounted only when `window.lingerDesktop.update` is present so browsers pay zero JS/CSS beyond the entry gate.
+- `src/features/desktop-update`: lazy-loaded v12 bottom-left porcelain update orb (`DesktopUpdateOrb` with plain-language per-state tooltips), top porcelain status capsules via `<UpdateStatusToast>` (`.linger-upd-toast`, pausing auto-dismiss on independent hover or focus: 8s one-time post-2+1 hot-update capsule whose dismiss button carries `data-voice-close` and persists via `markChangelogSeen`, and 4s silent up-to-date confirmation capsule), and centered luminous porcelain macOS-style single-version Software Update sheet (read-only `Close`-only sheet when `idle` with an installed-version eyebrow above changelog items and no `Check for Updates` CTA, hiding the bottom-left current-version badge whenever current and target versions match). `openDesktopUpdatePanel()` / `linger:open-desktop-update-panel` (from `AccountMenu`, coordinated by `useManualUpdateCheck`) opens the sheet immediately for actionable/failed/rollback states, or triggers a silent `api.check()` when `idle` (ignoring intermediate `idle` states while `api.check()` is in flight) that shows the 4s up-to-date capsule if nothing is available and opens the sheet only if an update or error arrives. Mounted only when `window.lingerDesktop.update` is present so browsers pay zero JS/CSS beyond the entry gate.
 - `src/features/teamhub`: Human API, Session, error, and realtime adapters.
 - `src/features/rooms`: Room routes, Chat, Timeline, the right sidebar (Agent Info, Activity, Thread, Document) and membership UI. External IM Channel Rooms (`room.channel` such as `wechat` or `imessage`) group under the sidebar `Channels` section with `<ChannelBrandIcon>`, render strictly view-only in Web (`ChannelViewOnlyBanner` in place of the composer, with threads, quote replies, `@` mentions, emoji reactions, forwarding into Channel Rooms, and Voice Mode disabled), and omit the top room header chip and Room Settings entry (all channel configuration lives under `Settings › Channels`).
   The Dock and Activity Sidebar localize tool steps from the same action IDs,
@@ -85,7 +89,25 @@ tool completions and the next call, until a narrative beat or Run stop.
   Task activity and conversation views pause their
   live indicators while the Task waits for approval. Task conversations refresh
   native history on Run revision changes, every three seconds while active,
-  and on an observed stop with one more read two seconds later. Native history
+  and on an observed stop with one more read two seconds later. Background Task
+  summaries (`GET /v0/rooms/{roomId}/background-tasks`, refreshed live via
+  `room-background-tasks` SSE invalidation hints with a 5-second fallback poll)
+  carry structured real-time `status` (`pending`, `queued`,
+  `loading_local_model`, `yielded`, `waiting_for_approval`,
+  `waiting_background`, `running`), optional `queue_ahead`, `activity_phase`,
+  and `activity_kind`. `BackgroundTasksPill` keeps concise count copy
+  (`{count} task(s)`) while switching its leading status icon between neutral
+  active execution, soft warning queued/loading waits, and approval waits
+  (never spinning when all tasks are waiting). Expanded popover rows omit
+  elapsed timestamps and stay two lines: running tasks show a neutral dot with
+  title + brief, while queued (folding internal `pending`, `queued`, and
+  `yielded`), `loading_local_model`, and `waiting_for_approval` tasks highlight
+  with the soft warning icon and replace the second line with the live waiting
+  status. Live updates also flow into `TaskConversationDialog` (which keeps
+  presentation events active alongside native trajectory records so mid-run
+  queue/yield states surface once in the middle run header without duplicating
+  top title pills or bottom activity notices, alongside
+  `TaskActivitiesPanelTab`). Native history
   pairs reused tool IDs by transcript position within their turn and parent.
   It folds copies within an attempt before matching complete replayed pairs.
   Activity details localize fixed progress labels and display free-form notes
@@ -97,7 +119,13 @@ tool completions and the next call, until a narrative beat or Run stop.
   Structured tool input hides protocol metadata from display and copy.
   Failed, canceled, and declined steps
   show one muted outcome chip beside the step title and render card errors in
-  muted monospace. Native reads of `.md`, `.mdx`, and `.markdown` files
+  muted monospace. TeamHub CLI failures fold inside clusters that make forward
+  progress (showing `Retried`, `Skipped`, or `Waiting` where applicable), do not
+  pin past the recent history limit, and simplify CLI error envelopes to one
+  localized line; settled steps omit ephemeral fixed progress labels such as
+  `Receiving output`, and `teamhub web open` presents as `fetch_web` with the
+  site hostname and browse icon (including for legacy `teamhub_open_web`
+  records) using non-completed phrasing when failed. Native reads of `.md`, `.mdx`, and `.markdown` files
   preserve the source and highlight headings, list markers, and bold spans.
 - `src/features/settings` & `src/features/local-computer/desktop-imessage*`: Settings › Channels (`settings/channels`) presents every external messaging channel as a `<ChannelCard>` row inside one `SettingsCard` (errors and unavailable notices above it), each a collapsible shell (`collapsible` decoupled from `enabled` so paused server bindings remain expandable for Account ID, Reconnect, and Disconnect), pairing QR graphics (`QrCodeGraphic`), WeChat server pairing/verification, and macOS Desktop iMessage permission steps, QR pairing, and allowed sender management.
 - `src/features/local-computer/computers-page.tsx`: Settings › Computers
@@ -137,9 +165,17 @@ tool completions and the next call, until a narrative beat or Run stop.
   external-app cleanup & `Recheck memory` prompts when other apps occupy pool
   memory or unified memory is constrained), keeps memory in each model row and
   `Details` rather than a page-level summary, offers a header `Recheck memory`
-  button (`POST .../local-models`), keeps the per-row `Use` action to switch
-  the active local model (rows show only the model's own state; the Agents' model simply offers no `Use`) (returning from BYOK on both direct-Pi and legacy
-  Bifrost Daemons) alongside `Start` / `Stop`, enables cross-mode per-agent
+  button (`POST .../local-models`), offers the per-row `Use` action that
+  switches the whole Computer's model source to that local model on older
+  Daemons without `status.direct_pi` (whose Agents follow that one model) and
+  on direct-Pi Computers outside local mode (the way back from BYOK or a
+  subscription). On older Daemons `Use` replaces `Start` on a stopped model;
+  on direct-Pi Computers it sits beside `Start`, which loads a model for the
+  Agents that name it without moving the rest. The Agents' model offers no
+  `Use`. A direct-Pi Computer in local mode assigns models per
+  Agent in Runtime settings, so its rows keep only `Start` / `Resume` /
+  `Stop`, and its recorded `runtime_model` never marks a model as the Agents'
+  (only Agents' own models do). The page enables cross-mode per-agent
   assignment when `status.direct_pi` is true, marks downloaded unloaded local
   models with a `Standby` badge in Pi model pickers, pins Thinking Machines'
   Inkling 2 Mini in a `Featured` section of its own
@@ -190,7 +226,12 @@ computer` group. An absent model is downloadable unless the Computer refuses
   memory is full and switching the model source once loaded, and `Make room`
   automatic Agent handoff once the replacement model loads when `Pi` is ready;
   rows offer no per-Agent `Use with` or `Open chat`), and maps every code and enum
-  label to English in `local-models-copy.ts`. Without `?computer=` the page
+  label to English in `local-models-copy.ts`. A row's publisher mark
+  (`local-model-brand-icon.tsx`, mirrored by Desktop Setup) is matched by
+  catalog id prefix, then `family`, then Hugging Face org, and drawn as a
+  transparent mark on the neutral tile; a one-color dark mark sets
+  `invertInDark`, and only an illustration with no separable mark fills the
+  tile (`fullBleed`). Without `?computer=` the page
   reopens the last owned Computer chosen in this browser
   (`last-models-computer.ts`, cleared on logout), else the desktop app opens its
   own Computer and a browser prefers an online Computer. The header
@@ -227,22 +268,13 @@ computer` group. An absent model is downloadable unless the Computer refuses
   Settings › Voice (on Local) for a Computer that still holds a legacy
   non-`auto` preference (and `env_forced` is false), `useAutoDownloadSource`
   silently resets its preference to `auto` once per Computer per session
-  without surfacing transient or unsupported-server errors. Decoupled `localmodels` kit updates live entirely inside
-  lazy-loaded `local-models-kit-update.tsx` (adding zero bytes to the initial
-  bundle): `LocalModelsKitUpdateBanner` mounts on the `Local model` tab for
-  online owners when a supported Computer reports an actionable state
-  (`available`, `incompatible`, `downloading`, `verifying`, `waiting_for_jobs`,
-  `activating`, `rolled_back`, `failed`), using a recessed single-row strip with
-  human-readable copy (no raw build string or engine hash list on the main
-  surface) and a restrained light `Update` pill; `AdvancedDialog` (the
-  Computer's details) shows only its hardware and `LocalModelsKitDetailsSection`,
-  which offers `Check for updates` until a check in that opening of the dialog
-  finds an update, then `Update`, and says when it is up to date. A check or
-  update the Computer accepted stays under way until a snapshot newer than the
-  one it was sent against (`observed_at`) settles, so a stale snapshot never
-  reads as the result. There is no rollback. Its
-  query key nests under `localModelsQueryKey(tenantId, computerId)` so existing
-  `local-models` and `computers` SSE hints refresh it automatically. Per-model
+  without surfacing transient or unsupported-server errors. `localmodels`
+  runtime package updates are unified into the Desktop 3+1 package update
+  pipeline rather than surfaced separately inside Settings › Models:
+  `AdvancedDialog` (Settings › Models › Details) shows only Memory and Hardware
+  facts, and Settings › Models never renders standalone kit update banners,
+  runtime update toggles, check/apply/rollback controls, or `/kit-update`
+  queries. Per-model
   in-place inference engine upgrades live in lazy-loaded
   `local-model-engine-upgrade.tsx` (`0 B` initial bundle impact): expanded
   details mount `LocalModelEngineUpgradeSection` (incremental download size,
@@ -276,26 +308,34 @@ computer` group. An absent model is downloadable unless the Computer refuses
   TeamHub dispatches to, preferring Local on cold start when an online Computer
   is available and no cloud key is active). TeamHub's `VoiceMediaPolicy` is the
   single source of truth for Voice Mode routing (no browser `localStorage`
-  live-mode flag): Cloud uses xAI Live when `live_supported` is true (else
+  live-mode flag): Cloud uses Grok or GPT-Live when `live_supported` is true (else
   cascaded Live or dictation), while Local (`speech_provider === "local"` or
-  `active_speech_provider === "local"`) never starts xAI Live and uses cascaded
+  `active_speech_provider === "local"`) never starts cloud Live and uses cascaded
   Live or dictation. Local is offered only when the Voice media policy reports
   `local_speech_enabled: true`; otherwise the page is Cloud only and reads no
   Computers. Switching to Local waits for the Computers list and forwards
   `configure` to local speech and local TTS. Sections are labelled regions built
   from `voice-settings-layout.tsx`:
-  1. Cloud: two separate provider sections — `Live voice calls` (`xAI`) and
-     `Meeting recording` (`Soniox`) — each with its own card using the same
-     `ProviderKeySettingRow` (`api-keys-settings.tsx`) pattern as Composio on
-     Settings › Services, rendered through `SettingRow`: provider brand logo,
-     one-line description
-     (including the server environment variable when set by the server, or
-     `Not set on this server.` when storage is unavailable), and an `Add key` /
+  1. Cloud: `Live voice calls` groups xAI (Grok) and, when supported,
+     OpenAI (GPT-Live 1.1) in one card with the same short description.
+     The card is a radio group. Each configured row selects the device
+     preference per tenant independently of its key button. A single
+     configured provider is selected automatically. With both configured
+     the default is Grok. A checked radio alone marks the selected cloud
+     model. Server-managed Live keys show `Set by your server` without
+     exposing environment variable names. The OpenAI dialog explains the model
+     access check and API credit usage. Throttling and exhausted credit have
+     separate messages. Cascaded Live uses an agent hint without a cloud
+     provider name. Local model rows retain their separate `In use` label.
+     `Meeting recording` (Soniox) has its own card. All keys use
+     `ProviderKeySettingRow` (`api-keys-settings.tsx`) as in Settings › Services,
+     rendered through `SettingRow`: provider brand logo, one-line description
+     (`Not set on this server.` when storage is unavailable), and an `Add key` /
      `Replace key` button when `can_save` is true. Clicking the button opens a
      `ModalDialog` backed by `useProviderKeyForm` (`PUT
 /v0/voice-provider-keys/{provider}`), with a `Get a key` link to the
      provider's console and a draft visibility toggle. Missing cloud keys lead
-     here from `VoiceKeyDialog` through `?provider=xai` or `?provider=soniox`,
+     here from `VoiceKeyDialog` through `?provider=xai`, `?provider=openai` or `?provider=soniox`,
      which shows the Cloud panel and opens that provider's key dialog when
      editable even if `speech_provider` is `local`, without a banner and
      without mutating the saved source on navigation. `ApiKeysSettings` manages only Composio; voice keys have no
@@ -319,13 +359,15 @@ computer` group. An absent model is downloadable unless the Computer refuses
      Both local lists are radio groups of `ModelChoiceRow`s
      (`voice-model-choice.tsx`); the row itself is the radio that picks the
      model. Rows carry no brand icon or model name: the title is a capability
-     label from structured fields only (`quality_rating`, `language_count`,
-     `disk_size_bytes`: Accurate, Multilingual, Tiny, Standard, Legacy;
-     `visibleLocalSpeechModels` soft-retires absent `fast-cjk` rows once a
-     compact multilingual `< 550 MiB` replacement takes the `Tiny` slot, while
-     keeping already-downloaded `fast-cjk` rows usable and deletable as `Legacy`;
-     remaining same-tier collisions read Higher or Best quality by size) and the
-     one line under it names
+     label from structured fields (`quality_rating`, `language_count`,
+     `disk_size_bytes`). The `fast-cjk` model (SenseVoice Small) is `Tiny`.
+     When it is offered, `visibleLocalSpeechModels` hides absent
+     `cohere-transcribe-2.0-nano` rows and keeps existing downloads usable
+     and deletable as `Legacy`. Without `fast-cjk`, a compact multilingual
+     model under 550 MiB can be `Tiny` alongside a full-size `Accurate` model.
+     Other labels include Multilingual and Standard. Any
+     remaining same-tier collisions read Higher or Best quality by size.
+     The line under the label names
      up to two known languages (e.g. `English and Chinese · {size}`) or falls
      back to `{count} languages · {size}`, replaced by download, loading or
      failure status while one applies. Download, Cancel, Retry, and (once
@@ -387,7 +429,10 @@ computer` group. An absent model is downloadable unless the Computer refuses
 - `src/features/settings`: Settings shell (`SettingsLayout`) and sections,
   including Settings › Phones (`settings/phones`, `PhonesSettingsPage`) for
   one-time QR phone pairing, paired phone approval and removal, same-Wi-Fi and
-  Tailscale direct connection status, and Relay status and toggle.
+  Tailscale direct connection status, and Relay status and toggle. On the
+  desktop that owns the local server, Phones also mirrors General's Keep
+  online setting. Only shells reporting `closedLid` show lid guidance.
+  A failure with the switch off warns that power settings may need recovery.
 - `src/i18n`: the interface languages (English and Simplified Chinese).
   `messages.ts` re-exports the React-free core from
   `@linger/service-kit/messages`, which the desktop shell shares,
@@ -427,7 +472,7 @@ computer` group. An absent model is downloadable unless the Computer refuses
   fields (showing a minimal Retry connection + Save diagnostics recovery card if
   local services are not yet ready), `AccountMenu` shows `Local workspace`
   without `Log out`, and **Settings › General** hides the credential plate and
-  keeps `Interface language` and `Prevent sleep` as clean single-line rows.
+  shows the `Keep online` switch with its power and lid guidance.
 - Login body copy uses the Room font and chat body typography tokens. Times,
   dividers, and the footer use the chat metadata tokens. Its titles keep their
   own scale, with desktop content inset toward the middle on both sides and
@@ -449,13 +494,29 @@ computer` group. An absent model is downloadable unless the Computer refuses
   on a different issue or after a confirmed healthy state. A Run with
   `cleanup_unconfirmed` asks the reader to check what it did and restart Linger
   on the Computer where it ran before retrying.
+- In Live, a `user_turn` with `continuation_of` set to a turn ID adds the new
+  words to that turn only while it is waiting to be saved. After its send
+  starts, show and save just the new words. Null marks an independent turn,
+  including deliberate repetition. Older runtimes may omit the field and
+  send cumulative transcripts. Keep unsaved Live replies in spoken order
+  before the next queued or saved turn in Chat, as in the voice window.
+  The 20-second save deadline does not end the thinking indicator. Clear it on
+  reply, interruption or exit. Send Standard Live the interface language for
+  spoken notices on connection and language changes. Show an unplayed
+  `timeout_notice` once, falling back to localizing the code for older runtimes.
+  Distinguish an unstarted action from an uncertain result.
 - Switching between Meeting and Voice Mode ends the previous session and
   releases its microphone before the new mode starts. Meeting saving can
   continue in the background. The sidebar Meeting entry spins only while a
-  Stop or save is under way: a transcript recovery shows its attempt
-  ("Recovering 2/8"), and a Stop that failed three times or a failed recovery
-  shows a red dot and opens the window on its Retry without starting a new
-  recording. If browser activation expires during the switch in a browser,
+  Stop or save is under way. Once TeamHub reports the audio saved, both
+  recovery and final delivery end the recording UI. Close the window and
+  restore the ordinary Meeting entry. Only the meeting notes footer follows
+  archive recovery. It discloses gaps if the final notes use a partial
+  transcript. On microphone reconnect, ignore an unrelated saved Capture
+  even if it is still recovering. Keep recording files marked with a
+  `capture_id` in chat without automatically opening the side panel.
+  A Stop that failed three times still opens on Retry because the
+  microphone may be recording. If browser activation expires during the switch in a browser,
   the new mode opens in the page; the desktop app needs no activation.
   During Live, the Meeting entry offers to start a new Meeting even while an
   earlier one is saving. Both in-page voice windows retain a visible, draggable
@@ -474,13 +535,18 @@ computer` group. An absent model is downloadable unless the Computer refuses
   `local_asr_model_` family, as an offline Computer for
   `local_asr_local_computer_offline`, and otherwise as local speech
   recognition that is not responding.
+  For each Live audio stream Web reads `totalSamplesReceived` with a fallback to `samplesReceived`.
   Meeting startup separates microphone connection (`Connecting the microphone…`)
   from speech recognition readiness (`Starting speech recognition…`), bounds
   retryable Capture start errors (`requestVoiceCaptureStart`, max 4 retries /
   20 s), never re-prompts the microphone on non-microphone readiness or
   connection timeouts, and fails fast when the LiveKit agent participant or
   TeamHub's `GET /v0/voice-sessions/{id}` (`runtime_failure_code` /
-  `runtime_failure_terminal`) reports a terminal ASR failure. During an active
+  `runtime_failure_terminal`) reports a terminal ASR failure. On join or
+  reconnect, the first LiveKit agent join or attribute update reporting the
+  current publisher generation and microphone track as ready prompts an
+  immediate TeamHub recheck. The 200 ms poll remains the fallback. A local
+  speech model can still be loading when input is ready. During an active
   Meeting capture, `observeVoiceRoom` tracks `linger.voice_asr_failure_*` and
   `linger.voice_asr_loading` as structured `asrFailure` / `asrLoading` state and
   `VoiceFocusNotices` surfaces live ASR failures while keeping the microphone
@@ -767,7 +833,11 @@ computer` group. An absent model is downloadable unless the Computer refuses
     `src/i18n/language.ts` and add `src/i18n/locales/<tag>.json`. Catalogs
     load on demand, so English users download none.
   - The choice is stored on the device (`localStorage["linger.language"]`);
-    an absent value means no explicit choice, which is English today. Tests
+    an absent value means no explicit choice, which is English today. Settings
+    saves an explicit choice to the signed-in Account for Profile revisions,
+    new Wiki pages, meeting summaries and Quick Notes once the catalog loads.
+    Selecting the language already displayed also saves the Account preference.
+    On sign-in, restore a device choice only if TeamHub has no selection. The interface itself remains local. Tests
     start in English: `src/test/setup.ts` resets the language after each test,
     and a test of translated text reads the expected string from the catalog
     instead of writing Chinese, which the repository gate allows only under

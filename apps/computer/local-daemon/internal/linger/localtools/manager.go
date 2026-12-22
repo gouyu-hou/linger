@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"maps"
 	"os"
@@ -30,13 +29,14 @@ import (
 // Options contains locally resolved installation paths. No wire request can
 // supply a tool executable or persistent profile path.
 type Options struct {
-	StateDirectory       string
-	NodePath             string
-	PlaywrightEntry      string
-	CuaPath              string
-	ComputerID           string
-	DisplayName          string
-	NativeHostExecutable string
+	TakeoverPath, TakeoverSecret string
+	StateDirectory               string
+	NodePath                     string
+	PlaywrightEntry              string
+	CuaPath                      string
+	ComputerID                   string
+	DisplayName                  string
+	NativeHostExecutable         string
 	// CuaEmbedded requires an already-running Cua child owned by the trusted
 	// embedding host. Its real OS grants must be attributed to that host.
 	// The ordinary signed-app installation never enables this option.
@@ -46,11 +46,15 @@ type Options struct {
 	// window-share watcher helper; empty auto-discovers next to the daemon.
 	WindowShareHelperPath string
 	// UIFeatures overrides rollout toggles; nil resolves from Environment.
-	UIFeatures  *computerconfig.UIFeatures
-	Environment map[string]string
+	UIFeatures *computerconfig.UIFeatures
+	// CLICredentials looks up the Daemon-managed Agent TeamHub CLI credential
+	// for best-effort Computer Use progress screenshot uploads.
+	CLICredentials CLICredentialLookup
+	Environment    map[string]string
 }
 
 type Manager struct {
+	takeover *takeoverBridge
 	// liveSlot admits one Live browser call at a time; see lockLive.
 	liveSlot     chan struct{}
 	liveSessions map[string]*liveBrowserSession
@@ -114,16 +118,14 @@ type Manager struct {
 	catalogMu sync.Mutex
 	cachedKey catalogKey
 	cached    *toolCatalog
-	// agentChromeOwner is the Operation that holds the Computer's own browser,
-	// and agentChromePID that Chrome's pid as last checked; see
-	// claimAgentChrome and isAgentChrome. Guarded by mu.
-	agentChromeOwner   *operation
-	agentChromePID     int
-	agentChromeChecked time.Time
+	// agentChromeOwner is the Operation that holds the Computer's shared
+	// everyday browser lease; see claimAgentChrome and isAgentChrome.
+	// Guarded by mu.
+	agentChromeOwner *operation
 	// sharedWindows holds, by bundle id, the user's own browser the Computer
-	// works in, such as their everyday Chrome or Safari, and the window in it
-	// that the Computer opened as its own; see launchEverydayChrome and
-	// launchAgentSafari.
+	// works in, such as their everyday Chrome, Edge, Firefox, or Safari, and
+	// the windows in it that the Computer opened; see launchEverydayBrowser
+	// and launchAgentSafari.
 	sharedWindows map[string]sharedWindow
 	// paceMu guards the persisted pace record of the Computer's own browser,
 	// paceLast (when that browser last finished an input), and paceWindow
@@ -139,6 +141,11 @@ type Manager struct {
 	// readLoop to exit.
 	computerUseMu      sync.Mutex
 	computerUseWindows map[*operation]map[uint32]activeComputerUseWindow
+	// windowShareMu guards windowShare, the shared macOS ScreenCaptureKit +
+	// floating PiP helper across all active Operations so concurrent CUA tasks
+	// stack in one preview deck. Never hold windowShareMu while calling close().
+	windowShareMu sync.Mutex
+	windowShare   *windowShareWatcher
 	// routeMu guards persisted per-owner Domain Route Memory.
 	routeMu      sync.Mutex
 	domainRoutes map[string]map[string]domainRouteRecord
@@ -175,6 +182,11 @@ func New(options Options) (*Manager, error) {
 			slog.Warn("agent_browser.retire_quit_record_failed", "error", err)
 		}
 	}
+	bridge, err := startTakeover(options.TakeoverPath, options.TakeoverSecret)
+	if err != nil {
+		return nil, err
+	}
+	m.takeover = bridge
 	return m, nil
 }
 
@@ -300,6 +312,8 @@ type operation struct {
 	// mode. Guarded by mu.
 	chromeInputs      int
 	chromeBlocked     string
+	takeoverStopped   bool
+	phoneReports      bool
 	chromeSites       map[string]bool
 	linuxAgentBrowser bool
 	// chromeHeld holds each window this task opened with launch_app to
@@ -353,7 +367,9 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	if op.userChrome != nil && op.userChrome.State == browserTokenInvalid {
 		op.userChromeRejected.Store(true)
 	}
-	op.chromeRequired = op.userChrome == nil && m.everydayChromeForOwner(spec.TenantID, spec.OwnerActorID)
+	// An opt-in handoff host starts unconnected owners in the isolated Agent
+	// profile. Never substitute that profile for an existing connection.
+	op.chromeRequired = m.takeover == nil && op.userChrome == nil && m.everydayChromeForOwner(spec.TenantID, spec.OwnerActorID)
 	catalog, err := m.toolCatalog(ctx, op)
 	if err != nil {
 		return errors.Join(err, op.close())
@@ -565,12 +581,12 @@ func (m *Manager) discoverCatalog(ctx context.Context, op *operation) (*toolCata
 // closes its client; if that cleanup is unconfirmed, the client stays in
 // op.cua for op.close and later calls fail instead of opening a second one.
 func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
-	// Close any replaced window-share watcher after releasing cuaMu so its
+	// Release any replaced window-share handle after releasing cuaMu so its
 	// readLoop callback cannot deadlock with StopComputerUseApp/StopAllComputerUse.
-	var oldWatcher *windowShareWatcher
+	var oldSession *cuaSession
 	defer func() {
-		if oldWatcher != nil {
-			oldWatcher.close()
+		if oldSession != nil {
+			oldSession.releaseWindowShare()
 		}
 	}()
 	op.cuaMu.Lock()
@@ -603,7 +619,11 @@ func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
 		return nil, errors.Join(err, closeErr)
 	}
 	if previous := op.cua; previous != nil {
-		oldWatcher = previous.windowShare
+		// Only release non-shared (per-session) watchers on driver replacement;
+		// the Manager-shared singleton keeps this Operation's live task watches.
+		if !previous.windowShareShared {
+			oldSession = previous
+		}
 		// A session replacing one whose driver stopped keeps the app it
 		// brought forward, so a user who switched apps meanwhile has still
 		// taken over.
@@ -743,7 +763,7 @@ func (m *Manager) namedJournal(name string) (*actionJournal, error) {
 
 // holdLane takes a lane unless ctx already holds it, so a run_actions call
 // keeps the screen and the clipboard until it ends. A cancelled call stops
-// waiting. No call holds two lanes. Browser calls take their lane only after
+// waiting. Only a browser handoff holds both, desktop first. Browser calls take their lane only after
 // their Chrome profile, so a call never waits for a profile while it holds a
 // lane.
 func (m *Manager) holdLane(ctx context.Context, name string) (context.Context, func(), error) {
@@ -755,10 +775,11 @@ func (m *Manager) holdLane(ctx context.Context, name string) (context.Context, f
 	case slot <- struct{}{}:
 		return context.WithValue(ctx, laneHeld{name}, true), func() { <-slot }, nil
 	case <-ctx.Done():
+		// The wait's end is detail; the call classifies as not sent only.
 		if name == desktopLane {
-			return ctx, nil, fmt.Errorf("COMPUTER_BUSY: another task was using the screen until this call ended (%v): %w", ctx.Err(), errNotSent) //nolint:errorlint // the wait's end is detail; the call classifies as not sent only
+			return ctx, nil, codedErrorf("COMPUTER_BUSY", "another task was using the screen until this call ended (%v): %w", ctx.Err(), errNotSent)
 		}
-		return ctx, nil, fmt.Errorf("COMPUTER_BUSY: another task of this Agent was using its browser until this call ended (%v): %w", ctx.Err(), errNotSent) //nolint:errorlint // the wait's end is detail; the call classifies as not sent only
+		return ctx, nil, codedErrorf("COMPUTER_BUSY", "another task of this Agent was using its browser until this call ended (%v): %w", ctx.Err(), errNotSent)
 	}
 }
 
@@ -980,6 +1001,10 @@ func (op *operation) releaseSocketsDir() {
 }
 
 func (m *Manager) Close() error {
+	if m.takeover != nil {
+		m.takeover.revoke()
+		_ = m.takeover.server.Close()
+	}
 	m.mu.Lock()
 	ops := make([]*operation, 0, len(m.operations))
 	for op := range m.operations {
@@ -1018,6 +1043,7 @@ func (m *Manager) Close() error {
 		}
 	}
 	m.mu.Unlock()
+	m.closeSharedWindowShare()
 	closeMacQueryHelper()
 	return errors.Join(errs...)
 }

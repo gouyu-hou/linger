@@ -1,4 +1,11 @@
-import type { ASRProvider, ASRStream } from "./asr.js";
+import {
+  addSpeechDuration,
+  type ASRProvider,
+  type ASRStream,
+  dominantLanguage,
+  speechLanguage,
+} from "./asr.js";
+import { joinPhrases } from "./dictation-asr.js";
 import {
   LiveSessionError,
   type LiveAudioFrameMeta,
@@ -22,6 +29,7 @@ const EXTERNAL_VAD_WINDOW_SAMPLES = 512; // 32 ms at 16 kHz (matches Silero)
 export interface CascadedInputCommit {
   readonly itemId: string;
   readonly text: string;
+  readonly language?: string;
   readonly eouWaitMs: number;
   readonly eotInferenceMs: number;
 }
@@ -31,6 +39,10 @@ export interface CascadedInputCallbacks {
   readonly isEventChannelClosed: () => boolean;
   readonly nextItemId: () => string;
   readonly emitEvent: (event: LiveEvent) => void;
+  readonly beforeCommit?: (itemId: string) => void;
+  readonly hasPendingReply?: () => boolean;
+  readonly onInputProgress?: (canResumeAudio: boolean, speech: boolean) => void;
+  readonly onRecognitionTimeout?: (itemId: string) => void;
   readonly onCommit: (commit: CascadedInputCommit) => void;
   readonly onFatalError: (
     error: LiveSessionError,
@@ -81,7 +93,9 @@ export class CascadedInputPipeline {
   #uncommittedSpeechPending = false;
   #committedSegments: string[] = [];
   #currentPartial = "";
-  #carriedUserText: string | undefined;
+  #finalLanguageMs = new Map<string, number>();
+  #partialLanguage?: string;
+  #carriedTurn: CascadedInputCommit | undefined;
 
   constructor(options: CascadedInputPipelineOptions) {
     this.#asr = options.asr;
@@ -94,11 +108,31 @@ export class CascadedInputPipeline {
   }
 
   get inTurn(): boolean {
-    return this.#turnController.inTurn;
+    // The controller returns to idle before the final transcript is handed off.
+    return this.#turnController.inTurn || this.#uncommittedSpeechPending;
   }
 
-  setCarriedUserText(text: string): void {
-    this.#carriedUserText = text;
+  get #canResumeAudio(): boolean {
+    return (
+      !this.#carriedTurn &&
+      !this.#currentPartial &&
+      this.#committedSegments.length === 0 &&
+      this.#asrStream?.belowDecodeThresholdAfterPause === true
+    );
+  }
+
+  get stalledInputTimeoutMs(): number {
+    return this.#turnController.stalledInputTimeoutMs;
+  }
+
+  expireStalledInput(itemId: string): void {
+    if (this.#activeItemId !== itemId || this.#callbacks.isClosed()) return;
+    this.#turnController.reset();
+    this.#handleTurnEvents([{ type: "asr_timeout", transcript: "" }]);
+  }
+
+  carryTurn(turn: CascadedInputCommit): void {
+    this.#carriedTurn = turn;
   }
 
   async start(): Promise<void> {
@@ -162,8 +196,20 @@ export class CascadedInputPipeline {
       }
     }
 
+    // Closing a sub-threshold segment resets the recognizer's pause flag.
+    // Only new speech or transcript evidence may close a released audio gate.
+    if (this.#uncommittedSpeechPending && vadObservations.length > 0)
+      this.#callbacks.onInputProgress?.(
+        this.#canResumeAudio,
+        vadObservations.some((activity) => activity.speech),
+      );
     for (const activity of vadObservations) {
-      const turnEvents = await this.#turnController.onVadActivity(activity);
+      const turnEvents = await this.#turnController.onVadActivity(
+        activity,
+        Boolean(
+          this.#asrStream?.finalize && this.#callbacks.hasPendingReply?.(),
+        ),
+      );
       if (
         this.#callbacks.isClosed() ||
         this.#muted ||
@@ -171,7 +217,7 @@ export class CascadedInputPipeline {
       ) {
         return;
       }
-      this.#handleTurnEvents(turnEvents);
+      this.#handleTurnEvents(turnEvents, meta?.vadActivities !== undefined);
     }
   }
 
@@ -193,7 +239,7 @@ export class CascadedInputPipeline {
       }
     } else if (!this.#turnController.inTurn && this.#uncommittedSpeechPending) {
       const text = this.#composeUserTranscript();
-      if (text || this.#carriedUserText) {
+      if (text || this.#carriedTurn) {
         this.#handleTurnEvents([
           {
             type: "commit",
@@ -224,7 +270,7 @@ export class CascadedInputPipeline {
 
   resetInputState(): void {
     this.#clearActiveItemWithoutCommit();
-    this.#carriedUserText = undefined;
+    this.#carriedTurn = undefined;
     this.#turnController.reset();
     this.#asrStream?.discardPending?.();
   }
@@ -386,10 +432,22 @@ export class CascadedInputPipeline {
           }
           const isFinal = event.kind === "final";
           if (isFinal) {
+            if (event.languageMs) {
+              for (const [language, ms] of event.languageMs)
+                addSpeechDuration(this.#finalLanguageMs, language, ms);
+            } else {
+              addSpeechDuration(
+                this.#finalLanguageMs,
+                event.language,
+                event.endOffsetMs - event.startOffsetMs,
+              );
+            }
             this.#committedSegments.push(text);
             this.#currentPartial = "";
+            this.#partialLanguage = undefined;
           } else {
             this.#currentPartial = text;
+            this.#partialLanguage = speechLanguage(event.language);
           }
           const combined = this.#composeUserTranscript();
           if (this.#activeItemId) {
@@ -423,7 +481,7 @@ export class CascadedInputPipeline {
             ]);
           }
         } else if (event.kind === "finalization_ack") {
-          this.#handleFinalizationAck();
+          this.#handleFinalizationAck(event.endOffsetMs);
         }
       }
       if (!this.#callbacks.isClosed()) {
@@ -452,9 +510,7 @@ export class CascadedInputPipeline {
     const itemId = this.#activeItemId;
     this.#activeItemId = undefined;
     this.#uncommittedSpeechPending = false;
-    this.#committedSegments = [];
-    this.#currentPartial = "";
-    this.#lastTurnTranscriptEndMs = 0;
+    this.#resetTranscript();
     if (itemId && !this.#callbacks.isClosed()) {
       this.#callbacks.emitEvent({
         type: "transcript_completed",
@@ -464,11 +520,11 @@ export class CascadedInputPipeline {
     }
   }
 
-  #handleFinalizationAck(): void {
-    const turnEvents = this.#turnController.onFinalizationAck();
+  #handleFinalizationAck(endOffsetMs?: number): void {
+    const turnEvents = this.#turnController.onFinalizationAck(endOffsetMs);
     if (turnEvents.length > 0) {
       this.#handleTurnEvents(turnEvents);
-    } else if (!this.#turnController.inTurn && this.#carriedUserText) {
+    } else if (!this.#turnController.inTurn && this.#carriedTurn) {
       this.#handleTurnEvents([
         {
           type: "commit",
@@ -488,24 +544,26 @@ export class CascadedInputPipeline {
     }
   }
 
-  #handleTurnEvents(turnEvents: readonly TurnControllerEvent[]): void {
+  #handleTurnEvents(
+    turnEvents: readonly TurnControllerEvent[],
+    sharedVad = false,
+  ): void {
     for (const event of turnEvents) {
       if (this.#callbacks.isClosed()) return;
       if (event.type === "speech_started") {
         this.#activeItemId = this.#callbacks.nextItemId();
         this.#uncommittedSpeechPending = true;
-        this.#committedSegments = [];
-        this.#currentPartial = "";
-        this.#lastTurnTranscriptEndMs = 0;
+        this.#resetTranscript();
         this.#callbacks.emitEvent({
           type: "speech_started",
           itemId: this.#activeItemId,
+          ...(sharedVad ? { source: "shared_vad" } : {}),
         });
       } else if (event.type === "request_final") {
         void this.#asrStream?.finalize?.().catch(() => undefined);
       } else if (event.type === "asr_timeout") {
         const spoken = this.#composeUserTranscript() || event.transcript;
-        if (spoken || this.#carriedUserText) {
+        if (spoken || this.#carriedTurn) {
           this.#handleTurnEvents([
             {
               type: "commit",
@@ -516,6 +574,8 @@ export class CascadedInputPipeline {
             },
           ]);
         } else {
+          if (this.#activeItemId)
+            this.#callbacks.onRecognitionTimeout?.(this.#activeItemId);
           this.#committedAudioEndMs = Math.max(
             this.#committedAudioEndMs,
             this.#asrAudioEndMs,
@@ -525,24 +585,23 @@ export class CascadedInputPipeline {
         }
       } else if (event.type === "commit") {
         const itemId = this.#activeItemId ?? this.#callbacks.nextItemId();
-        const spoken = this.#composeUserTranscript() || event.transcript;
-        const carried = this.#carriedUserText;
-        this.#carriedUserText = undefined;
-        const finalTranscript = carried
-          ? spoken
-            ? `${carried} ${spoken}`
-            : carried
-          : spoken;
+        const spoken = this.#composeUserTranscript() || event.transcript.trim();
+        // Settle the prior generation before reading its unheard question.
+        if (spoken) this.#callbacks.beforeCommit?.(itemId);
+        const carried = this.#carriedTurn;
+        this.#carriedTurn = undefined;
         this.#committedAudioEndMs = Math.max(
           this.#committedAudioEndMs,
           this.#asrAudioEndMs,
           this.#lastTurnTranscriptEndMs,
         );
-        this.#lastTurnTranscriptEndMs = 0;
+        const language =
+          dominantLanguage(this.#finalLanguageMs) ??
+          this.#partialLanguage ??
+          carried?.language;
         this.#activeItemId = undefined;
         this.#uncommittedSpeechPending = false;
-        this.#committedSegments = [];
-        this.#currentPartial = "";
+        this.#resetTranscript();
         // Discard any buffered local ASR audio for the utterance we just
         // committed so silence frames after the reply finishes cannot flush
         // the same speech segment a second time as a duplicate final.
@@ -550,16 +609,27 @@ export class CascadedInputPipeline {
         this.#callbacks.emitEvent({
           type: "transcript_completed",
           itemId,
-          text: finalTranscript,
+          text: spoken,
+          continuationOf: carried?.itemId ?? null,
         });
+        // A noise-only interruption resumes the same question and reply owner.
         this.#callbacks.onCommit({
-          itemId,
-          text: finalTranscript,
+          itemId: carried && !spoken ? carried.itemId : itemId,
+          text: carried ? joinPhrases([carried.text, spoken]) : spoken,
+          language,
           eouWaitMs: event.eouWaitMs,
           eotInferenceMs: event.eotInferenceMs,
         });
       }
     }
+  }
+
+  #resetTranscript(): void {
+    this.#lastTurnTranscriptEndMs = 0;
+    this.#committedSegments = [];
+    this.#currentPartial = "";
+    this.#finalLanguageMs.clear();
+    this.#partialLanguage = undefined;
   }
 
   #composeUserTranscript(): string {

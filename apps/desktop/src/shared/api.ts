@@ -42,6 +42,7 @@ export interface DesktopSettings {
   readonly serverUrl: string;
   readonly displayName: string;
   readonly preventSleep: boolean;
+  readonly closedLid?: "off" | "starting" | "active" | "failed";
 }
 
 // Signing in with the owner account of the Linger this app installed; the
@@ -87,12 +88,13 @@ export type DesktopPermissionStep =
   | { readonly action: "relaunch"; readonly subject: "linger" };
 
 export type UpdateChannel = "stable" | "beta" | "canary";
-export type UpdateScope = "shell" | "backend" | "web";
+export type UpdateScope = "shell" | "backend" | "web" | "localmodels";
 export type UpdateActionKind =
   | "reload-page"
   | "restart-services"
   | "restart-app"
-  | "download-shell";
+  | "download-shell"
+  | "hot-swap-localmodels";
 
 export type DesktopChangelogIcon =
   | "sparkles"
@@ -135,6 +137,10 @@ export interface DesktopVersionInfo {
   readonly appVersion: string;
   readonly channel: UpdateChannel;
   readonly lastSeenChangelogVersion?: string;
+  readonly completedUpdate?: {
+    readonly version: string;
+    readonly fromVersion?: string;
+  };
   readonly rollbackNotice?: {
     readonly fromVersion: string;
     readonly toVersion: string;

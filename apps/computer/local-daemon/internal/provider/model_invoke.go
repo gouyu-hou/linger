@@ -159,9 +159,15 @@ type ModelInvokeRequest struct {
 	// a minimal Pi extension when targeting a managed local llama.cpp model or a
 	// probed openai-chat BYOK endpoint that enforces it.
 	PiNativeJSONSchema bool
+	// PiReasoningBudgetTokens bounds automatic reasoning before the first
+	// streamed reply. Zero leaves the engine's own policy unchanged.
+	PiReasoningBudgetTokens int
 	// LocalEngine names the structured local serving engine ("polystrata" or
 	// "llama.cpp") resolved from the local model catalog for telemetry.
 	LocalEngine string
+	// PiPromptExceedsContext checks an ambiguous rejection with the local
+	// model's tokenizer. It is only set for managed PolyStrata calls.
+	PiPromptExceedsContext func(ctx context.Context, instructions, input string) bool
 	// Environment carries per-call overrides (for example PI_CODING_AGENT_DIR
 	// injected after waking a standby local model).
 	Environment map[string]string
@@ -424,6 +430,7 @@ func (m ModelInvoker) invoke(ctx context.Context, request ModelInvokeRequest, in
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
 	defer cancel()
 	command := exec.CommandContext(invokeCtx, installed.ExecutablePath, invocation.args...)
+	process.HideWindow(command)
 	command.Dir = work
 	command.Env = environmentList(invocation.environment)
 	prompt := modelInvokePrompt(request.Instructions, request.Input)

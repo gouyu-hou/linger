@@ -1138,10 +1138,11 @@ func (e LocalModelsKitOrigin) Valid() bool {
 
 // Defines values for LocalModelsKitUpdateActionKind.
 const (
-	LocalModelsKitUpdateActionApply    LocalModelsKitUpdateActionKind = "apply"
-	LocalModelsKitUpdateActionCheck    LocalModelsKitUpdateActionKind = "check"
-	LocalModelsKitUpdateActionDismiss  LocalModelsKitUpdateActionKind = "dismiss"
-	LocalModelsKitUpdateActionRollback LocalModelsKitUpdateActionKind = "rollback"
+	LocalModelsKitUpdateActionApply         LocalModelsKitUpdateActionKind = "apply"
+	LocalModelsKitUpdateActionCheck         LocalModelsKitUpdateActionKind = "check"
+	LocalModelsKitUpdateActionDismiss       LocalModelsKitUpdateActionKind = "dismiss"
+	LocalModelsKitUpdateActionRollback      LocalModelsKitUpdateActionKind = "rollback"
+	LocalModelsKitUpdateActionSetAutoUpdate LocalModelsKitUpdateActionKind = "set_auto_update"
 )
 
 // Valid indicates whether the value is a known member of the LocalModelsKitUpdateActionKind enum.
@@ -1154,6 +1155,8 @@ func (e LocalModelsKitUpdateActionKind) Valid() bool {
 	case LocalModelsKitUpdateActionDismiss:
 		return true
 	case LocalModelsKitUpdateActionRollback:
+		return true
+	case LocalModelsKitUpdateActionSetAutoUpdate:
 		return true
 	default:
 		return false
@@ -2108,6 +2111,24 @@ func (e WikiRefreshSessionSourceKind) Valid() bool {
 	}
 }
 
+// Defines values for GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage.
+const (
+	En   GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage = "en"
+	ZhCN GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage = "zh-CN"
+)
+
+// Valid indicates whether the value is a known member of the GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage enum.
+func (e GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage) Valid() bool {
+	switch e {
+	case En:
+		return true
+	case ZhCN:
+		return true
+	default:
+		return false
+	}
+}
+
 // AgentDebugHistoryInstructionBlock defines model for AgentDebugHistoryInstructionBlock.
 type AgentDebugHistoryInstructionBlock struct {
 	ContentOrdinal *int   `json:"content_ordinal,omitempty"`
@@ -2985,7 +3006,8 @@ type LocalModelsKitActionAckOutcome string
 // LocalModelsKitActionCommand TeamHub asks Agent Service to send one execute local_models_kit frame to an owned Computer.
 type LocalModelsKitActionCommand struct {
 	// Action Action the owner can trigger on a Computer's localmodels kit updater.
-	Action LocalModelsKitUpdateActionKind `json:"action"`
+	Action            LocalModelsKitUpdateActionKind `json:"action"`
+	AutoUpdateEnabled *bool                          `json:"auto_update_enabled,omitempty"`
 
 	// Channel Release channel selected for a localmodels kit check or update.
 	Channel *LocalModelsKitChannel `json:"channel,omitempty"`
@@ -3024,7 +3046,25 @@ type LocalModelsKitUpdateState string
 
 // LocalModelsKitUpdateStatus Status snapshot of the Computer's localmodels kit updater.
 type LocalModelsKitUpdateStatus struct {
-	AutoCheckEnabled bool               `json:"auto_check_enabled"`
+	AutoCheckEnabled bool `json:"auto_check_enabled"`
+
+	// AutoUpdateEnabled Whether silent automatic installation of signed stable thin-kit localmodels updates is currently enabled on this Computer. Sent only when service_features declares local_models_kit_auto_update.
+	AutoUpdateEnabled *bool `json:"auto_update_enabled,omitempty"`
+
+	// AutoUpdateEnvForced True when LINGER_LOCALMODELS_KIT_AUTO_UPDATE explicitly overrides the persisted automatic update preference on this Computer.
+	AutoUpdateEnvForced *bool `json:"auto_update_env_forced,omitempty"`
+
+	// AutoUpdateLastError Concise diagnostic summary of the last silent auto-update failure, scrubbed for the owner and omitted for other tenant members.
+	AutoUpdateLastError *string `json:"auto_update_last_error,omitempty"`
+
+	// AutoUpdateSkipReason Structured reason why silent automatic apply was skipped for an available update (for example disabled, env_disabled, non_stable_channel, non_thin_kit, retry_backoff, failure_suppressed).
+	AutoUpdateSkipReason *string `json:"auto_update_skip_reason,omitempty"`
+
+	// AutoUpdated True when the active kit version was installed by a silent automatic update and the notice has not been dismissed.
+	AutoUpdated *bool `json:"auto_updated,omitempty"`
+
+	// AutoUpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AutoUpdatedAt    *Timestamp         `json:"auto_updated_at,omitempty"`
 	AvailableEngines *map[string]string `json:"available_engines,omitempty"`
 	AvailableVersion *string            `json:"available_version,omitempty"`
 	Channel          *string            `json:"channel,omitempty"`
@@ -3045,12 +3085,21 @@ type LocalModelsKitUpdateStatus struct {
 	IncompatibleReason *string               `json:"incompatible_reason,omitempty"`
 
 	// LastAppliedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	LastAppliedAt    *Timestamp           `json:"last_applied_at,omitempty"`
-	MinLingerVersion *string              `json:"min_linger_version,omitempty"`
-	ReleaseNotes     *map[string][]string `json:"release_notes,omitempty"`
-	RolledBackFrom   *string              `json:"rolled_back_from,omitempty"`
-	RolledBackTo     *string              `json:"rolled_back_to,omitempty"`
-	SpeedBps         *int64               `json:"speed_bps,omitempty"`
+	LastAppliedAt    *Timestamp `json:"last_applied_at,omitempty"`
+	MinLingerVersion *string    `json:"min_linger_version,omitempty"`
+
+	// PreviousVersion Previously active or bundled localmodels kit version that rollback restores when rollback_available is true.
+	PreviousVersion *string              `json:"previous_version,omitempty"`
+	ReleaseNotes    *map[string][]string `json:"release_notes,omitempty"`
+
+	// ReleaseNotesUrl Optional HTTPS release notes URL signed inside the kit manifest.
+	ReleaseNotesUrl *string `json:"release_notes_url,omitempty"`
+
+	// RollbackAvailable True when a verified previous localmodels kit is available on disk for immediate zero-restart rollback.
+	RollbackAvailable *bool   `json:"rollback_available,omitempty"`
+	RolledBackFrom    *string `json:"rolled_back_from,omitempty"`
+	RolledBackTo      *string `json:"rolled_back_to,omitempty"`
+	SpeedBps          *int64  `json:"speed_bps,omitempty"`
 
 	// State Lifecycle state of the Computer's decoupled localmodels kit updater.
 	State LocalModelsKitUpdateState `json:"state"`
@@ -3997,6 +4046,9 @@ type UpdateDocumentBlockSemanticOperation struct {
 type VoiceLiveLlmStreamRequest struct {
 	AgentActorId *string `json:"agent_actor_id,omitempty"`
 
+	// AllowRetry Defaults to true. Set false when recovery has already consumed the one pre-output retry for this turn.
+	AllowRetry *bool `json:"allow_retry,omitempty"`
+
 	// ExpectedSessionInstanceId Optional resident session instance ID required to continue a previously seeded session without amnesia.
 	ExpectedSessionInstanceId *string `json:"expected_session_instance_id,omitempty"`
 	Input                     string  `json:"input"`
@@ -4235,6 +4287,15 @@ type GetMemoryRebuildParams struct {
 	// OwnerActorId Human actor; must resolve to exactly one Another Me subject.
 	OwnerActorId *AgentId `form:"owner_actor_id,omitempty" json:"owner_actor_id,omitempty"`
 }
+
+// GenerateWikiRefreshCandidatesParams defines parameters for GenerateWikiRefreshCandidates.
+type GenerateWikiRefreshCandidatesParams struct {
+	// XLingerOutputLanguage The Wiki owner's explicit language choice. Without it, follow the source language.
+	XLingerOutputLanguage *GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage `json:"X-Linger-Output-Language,omitempty"`
+}
+
+// GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage defines parameters for GenerateWikiRefreshCandidates.
+type GenerateWikiRefreshCandidatesParamsXLingerOutputLanguage string
 
 // NormalizeDocumentParams defines parameters for NormalizeDocument.
 type NormalizeDocumentParams struct {
@@ -5319,9 +5380,9 @@ type ClientInterface interface {
 	TranscribeLocalAsr(ctx context.Context, body TranscribeLocalAsrJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GenerateWikiRefreshCandidatesWithBody request with any body
-	GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wikiRefreshId TeamHubId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+	GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+	GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetLlmWikiReadiness request
 	GetLlmWikiReadiness(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -5878,8 +5939,8 @@ func (c *Client) TranscribeLocalAsr(ctx context.Context, body TranscribeLocalAsr
 	return c.Client.Do(req)
 }
 
-func (c *Client) GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wikiRefreshId TeamHubId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewGenerateWikiRefreshCandidatesRequestWithBody(c.Server, wikiRefreshId, contentType, body)
+func (c *Client) GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGenerateWikiRefreshCandidatesRequestWithBody(c.Server, wikiRefreshId, params, contentType, body)
 	if err != nil {
 		return nil, err
 	}
@@ -5890,8 +5951,8 @@ func (c *Client) GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wiki
 	return c.Client.Do(req)
 }
 
-func (c *Client) GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewGenerateWikiRefreshCandidatesRequest(c.Server, wikiRefreshId, body)
+func (c *Client) GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGenerateWikiRefreshCandidatesRequest(c.Server, wikiRefreshId, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -7476,18 +7537,18 @@ func NewTranscribeLocalAsrRequestWithBody(server string, contentType string, bod
 }
 
 // NewGenerateWikiRefreshCandidatesRequest calls the generic GenerateWikiRefreshCandidates builder with application/json body
-func NewGenerateWikiRefreshCandidatesRequest(server string, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody) (*http.Request, error) {
+func NewGenerateWikiRefreshCandidatesRequest(server string, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
 	buf, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
 	bodyReader = bytes.NewReader(buf)
-	return NewGenerateWikiRefreshCandidatesRequestWithBody(server, wikiRefreshId, "application/json", bodyReader)
+	return NewGenerateWikiRefreshCandidatesRequestWithBody(server, wikiRefreshId, params, "application/json", bodyReader)
 }
 
 // NewGenerateWikiRefreshCandidatesRequestWithBody generates requests for GenerateWikiRefreshCandidates with any type of body
-func NewGenerateWikiRefreshCandidatesRequestWithBody(server string, wikiRefreshId TeamHubId, contentType string, body io.Reader) (*http.Request, error) {
+func NewGenerateWikiRefreshCandidatesRequestWithBody(server string, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader) (*http.Request, error) {
 	var err error
 
 	var pathParam0 string
@@ -7518,6 +7579,21 @@ func NewGenerateWikiRefreshCandidatesRequestWithBody(server string, wikiRefreshI
 	}
 
 	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		if params.XLingerOutputLanguage != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "X-Linger-Output-Language", *params.XLingerOutputLanguage, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("X-Linger-Output-Language", headerParam0)
+		}
+
+	}
 
 	return req, nil
 }
@@ -9537,9 +9613,9 @@ type ClientWithResponsesInterface interface {
 	TranscribeLocalAsrWithResponse(ctx context.Context, body TranscribeLocalAsrJSONRequestBody, reqEditors ...RequestEditorFn) (*TranscribeLocalAsrResponse, error)
 
 	// GenerateWikiRefreshCandidatesWithBodyWithResponse request with any body
-	GenerateWikiRefreshCandidatesWithBodyWithResponse(ctx context.Context, wikiRefreshId TeamHubId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error)
+	GenerateWikiRefreshCandidatesWithBodyWithResponse(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error)
 
-	GenerateWikiRefreshCandidatesWithResponse(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error)
+	GenerateWikiRefreshCandidatesWithResponse(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error)
 
 	// GetLlmWikiReadinessWithResponse request
 	GetLlmWikiReadinessWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetLlmWikiReadinessResponse, error)
@@ -11961,16 +12037,16 @@ func (c *ClientWithResponses) TranscribeLocalAsrWithResponse(ctx context.Context
 }
 
 // GenerateWikiRefreshCandidatesWithBodyWithResponse request with arbitrary body returning *GenerateWikiRefreshCandidatesResponse
-func (c *ClientWithResponses) GenerateWikiRefreshCandidatesWithBodyWithResponse(ctx context.Context, wikiRefreshId TeamHubId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error) {
-	rsp, err := c.GenerateWikiRefreshCandidatesWithBody(ctx, wikiRefreshId, contentType, body, reqEditors...)
+func (c *ClientWithResponses) GenerateWikiRefreshCandidatesWithBodyWithResponse(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error) {
+	rsp, err := c.GenerateWikiRefreshCandidatesWithBody(ctx, wikiRefreshId, params, contentType, body, reqEditors...)
 	if err != nil {
 		return nil, err
 	}
 	return ParseGenerateWikiRefreshCandidatesResponse(rsp)
 }
 
-func (c *ClientWithResponses) GenerateWikiRefreshCandidatesWithResponse(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error) {
-	rsp, err := c.GenerateWikiRefreshCandidates(ctx, wikiRefreshId, body, reqEditors...)
+func (c *ClientWithResponses) GenerateWikiRefreshCandidatesWithResponse(ctx context.Context, wikiRefreshId TeamHubId, params *GenerateWikiRefreshCandidatesParams, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error) {
+	rsp, err := c.GenerateWikiRefreshCandidates(ctx, wikiRefreshId, params, body, reqEditors...)
 	if err != nil {
 		return nil, err
 	}

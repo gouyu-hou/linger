@@ -20,12 +20,13 @@ must stay private to you (`chmod 600`); otherwise the app stops and says how
 to fix it. Docker Compose and `pnpm dev` read these keys from the root `.env`
 instead.
 
-| Name               | Turns on                                                     |
-| ------------------ | ------------------------------------------------------------ |
-| `COMPOSIO_API_KEY` | Connected apps such as Gmail, GitHub and Slack               |
-| `SONIOX_API_KEY`   | Recording, dictation and meeting transcripts (overrides app) |
-| `XAI_API_KEY`      | Grok Live voice mode, without Soniox (overrides app)         |
-| `TZ`               | The services' time zone, for example `America/New_York`      |
+| Name                  | Turns on                                                     |
+| --------------------- | ------------------------------------------------------------ |
+| `COMPOSIO_API_KEY`    | Connected apps such as Gmail, GitHub and Slack               |
+| `SONIOX_API_KEY`      | Recording, dictation and meeting transcripts (overrides app) |
+| `XAI_API_KEY`         | Grok Live voice mode, without Soniox (overrides app)         |
+| `OPENAI_LIVE_API_KEY` | GPT-Live 1.1 voice mode, without Soniox (overrides app)      |
+| `TZ`                  | The services' time zone, for example `America/New_York`      |
 
 Voice keys are normally saved in the app itself; a voice key written here
 still works and takes precedence over the one saved in the app.
@@ -95,15 +96,15 @@ Run the pinned script without cloning the repository:
 
 ```sh
 # global
-curl -fsSL https://cdn.jsdelivr.net/npm/@simplexai/localmodels@0.2.0/stack.sh | sh -s -- --region global --help
+curl -fsSL https://cdn.jsdelivr.net/npm/@simplexai/localmodels@0.2.5/stack.sh | sh -s -- --region global --help
 # cn
-curl -fsSL https://releases.heylinger.com/cli/localmodels/0.2.0/stack.sh | sh -s -- --region cn --help
+curl -fsSL https://releases.heylinger.com/cli/localmodels/0.2.5/stack.sh | sh -s -- --region cn --help
 ```
 
 ```powershell
-irm https://cdn.jsdelivr.net/npm/@simplexai/localmodels@0.2.0/stack.ps1 -OutFile stack.ps1
+irm https://cdn.jsdelivr.net/npm/@simplexai/localmodels@0.2.5/stack.ps1 -OutFile stack.ps1
 powershell -ExecutionPolicy Bypass -File .\stack.ps1 -Region global --help
-# cn script URL: https://releases.heylinger.com/cli/localmodels/0.2.0/stack.ps1
+# cn script URL: https://releases.heylinger.com/cli/localmodels/0.2.5/stack.ps1
 ```
 
 The cn script comes from the release CDN, where the release job uploads it and reads it back by

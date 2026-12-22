@@ -83,6 +83,10 @@ const ComputerPermissionDecision = lazy(async () => {
   const module = await import("./decision-computer-permission-view");
   return { default: module.ComputerPermissionDecision };
 });
+const WebSiteAuthDecision = lazy(async () => {
+  const module = await import("./decision-web-site-auth-view");
+  return { default: module.WebSiteAuthDecision };
+});
 
 export type DecisionMessageCard = Extract<
   TeamHubMessageCard,
@@ -130,6 +134,7 @@ export function DecisionCard(props: DecisionCardProps) {
         </Suspense>
       );
     case "profile_setup_apps":
+    case "profile_setup_web_search":
     case "profile_setup_sources":
       return (
         <Suspense fallback={null}>
@@ -164,6 +169,12 @@ export function DecisionCard(props: DecisionCardProps) {
       return (
         <Suspense fallback={null}>
           <ComputerPermissionDecision {...props} />
+        </Suspense>
+      );
+    case "web_site_auth":
+      return (
+        <Suspense fallback={null}>
+          <WebSiteAuthDecision {...props} />
         </Suspense>
       );
     default:
@@ -703,8 +714,18 @@ function doneLine(
     }
     case "expired":
       return {
-        icon: Clock01Icon,
-        text: t(cardsMessages.expired),
+        icon:
+          card.outcome_code === "withdrawn_by_agent" ||
+          card.outcome_code === "stopped_by_user"
+            ? Cancel01Icon
+            : Clock01Icon,
+        text: t(
+          card.outcome_code === "withdrawn_by_agent"
+            ? cardsMessages.withdrawn
+            : card.outcome_code === "stopped_by_user"
+              ? cardsMessages.stopped
+              : cardsMessages.expired,
+        ),
         tone: "muted",
       };
     default:

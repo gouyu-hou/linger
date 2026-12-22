@@ -19,9 +19,14 @@ import {
 } from "electron";
 
 import { lingerHome } from "@linger/local-installation/home";
-import { isValidSemver } from "@linger/local-installation/localmodels-active";
+import {
+  ENV_DESKTOP_UPDATE_CHANNEL,
+  ENV_LOCALMODELS_UPDATE_CHANNEL,
+  isValidSemver,
+} from "@linger/local-installation/localmodels-active";
 
 import { matchLanguage, translator } from "../i18n/language.js";
+import { syncAboutPanelVersion } from "./about-panel.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
 import { ArtifactFolders } from "./artifact-folders.js";
@@ -94,7 +99,11 @@ import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { retainNotification } from "./notification-lifecycle.js";
 import { openWithXdg } from "./open-url.js";
-import { PowerGuardModule, type PowerApi } from "./power-guard.js";
+import {
+  closedLidHelper,
+  PowerGuardModule,
+  type PowerApi,
+} from "./power-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { SetupWindowModule } from "./setup-window.js";
 import { loginShellEnvironment, withLoginShell } from "./shell-env.js";
@@ -107,6 +116,7 @@ import {
 import { createProxiedFetch } from "./system-proxy.js";
 import { TrayModule } from "./tray.js";
 import { updateNotice } from "./tray-menu.js";
+import { compareVersions } from "./update-manifest.js";
 import { UpdaterModule, updateInstallFor } from "./updater.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
@@ -308,6 +318,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const shellDaemonPath = daemonExecutable();
   const nodeBinaryName = process.platform === "win32" ? "node.exe" : "node";
   const bundleStoreRef: { current?: BundleStoreModule } = {};
+  const bundleUpdaterRef: { current?: BundleUpdaterModule } = {};
   const releaseOrchestratorRef: { current?: ReleaseOrchestratorModule } = {};
   const shellVersion =
     (!app.isPackaged && process.env.LINGER_SHELL_VERSION) || VERSION;
@@ -487,6 +498,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       lifecycle.requestUpdateQuit();
     },
     openExternal: (url) => shell.openExternal(url),
+    isManagedByBundleUpdater: () =>
+      bundleUpdaterRef.current?.shouldManageUpdates() ?? false,
   });
   // The app's own macOS permissions, which the daemon asks about over stdio
   // and the page acts on over IPC.
@@ -522,6 +535,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
     isPackaged: app.isPackaged,
   });
+  syncAboutPanelVersion(
+    app,
+    initialDaemon.appVersion || shellVersion,
+    shellVersion,
+  );
   if (initialDaemon.source === "store") {
     log.info("computer_daemon.cold_start_store", {
       appVersion: initialDaemon.appVersion,
@@ -551,6 +569,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       initialDaemon.appVersion || shellVersion,
     ),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+    reconcileLocalmodelsRuntime: async (ctx, env) => {
+      await localServer.reconcileLocalmodelsRuntimeEnvironment({ ctx, env });
+    },
     ...(devLocalmodels ? { devLocalmodels } : {}),
     ...(process.platform === "win32"
       ? { protect: protectWithDaemon(initialDaemon.daemonPath) }
@@ -605,6 +626,33 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     enabled: app.isPackaged || process.env.LINGER_ENABLE_BUNDLE_UPDATER === "1",
     isLocalMode: isLocalServerMode,
     fetch: outboundFetch,
+    onShellUpgradeRequired: async ({ manifest, background }) => {
+      if (
+        manifest.shell &&
+        compareVersions(manifest.shell.version, shellVersion) > 0
+      ) {
+        await updater.applyVerifiedShell(manifest.shell, {
+          releaseNotesUrl:
+            compareVersions(manifest.shell.version, manifest.appVersion) === 0
+              ? manifest.releaseNotesUrl
+              : undefined,
+          background,
+        });
+        return { failed: updater.state().kind === "failed" };
+      }
+      await updater.check();
+      return { failed: updater.state().kind === "failed" };
+    },
+    onManifestMissing: async ({ channel }) => {
+      if (channel === "stable") {
+        await updater.check();
+        return { failed: updater.state().kind === "failed" };
+      }
+      return { failed: false };
+    },
+    onCompatibleManifest: () => {
+      updater.clearFailure();
+    },
     ...(bundlePublicKey ? { publicKey: bundlePublicKey } : {}),
     ...(bundleCheckDelayMs !== undefined
       ? { checkDelayMs: bundleCheckDelayMs }
@@ -613,6 +661,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       ? { checkIntervalMs: bundleCheckIntervalMs }
       : {}),
   });
+  bundleUpdaterRef.current = bundleUpdater;
   const dbBackupHooks = createV2DatabaseBackupHooks({
     getHome: () => bundleStore.home,
     installerDirectory: path.join(here, "../installer"),
@@ -841,9 +890,60 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         verifyLocalIdentity: () => localServer.verifyLocalIdentity(),
       });
     },
+    applyLocalmodels: async (release) => {
+      const lmEntry = release.modules.localmodels;
+      if (!lmEntry || lmEntry.source === "shell") {
+        return { ok: true, noOp: true };
+      }
+      const signed = await bundleStore.readSignedManifestSnapshot(
+        release.appVersion,
+      );
+      if (!signed) {
+        return {
+          ok: false,
+          errorCode: "missing_manifest_snapshot",
+          error: `Signed app-manifest.json snapshot missing for ${release.appVersion}`,
+        };
+      }
+      const kitArchivePath = bundleStore.localmodelsArchivePath(
+        "localmodels",
+        lmEntry.artifactId,
+      );
+      const pyEntry = release.modules["localmodels-python"];
+      const pythonArchivePath =
+        pyEntry && pyEntry.source !== "shell"
+          ? bundleStore.localmodelsArchivePath(
+              "localmodels-python",
+              pyEntry.artifactId,
+            )
+          : undefined;
+      const ready = await computerDaemon.waitUntilReady(15_000);
+      if (!ready) {
+        return {
+          ok: false,
+          errorCode: "daemon_unavailable",
+          error: "Local computer daemon did not become ready in time",
+        };
+      }
+      return await computerDaemon.applyUnifiedLocalmodels({
+        appManifestRaw: signed.rawBytes.toString("utf8"),
+        appManifestSignature: signed.signature,
+        target: bundleTarget,
+        kitArchivePath,
+        ...(pythonArchivePath ? { pythonArchivePath } : {}),
+      });
+    },
     suspendAutoRecovery: (reason) => localServer.suspendRecovery(reason),
   });
   releaseOrchestratorRef.current = releaseOrchestrator;
+  bus.on("release.committed", (appVersion) => {
+    syncAboutPanelVersion(app, appVersion, shellVersion);
+  });
+  bus.on("release.rolled_back", () => {
+    void activeAppVersion().then((effectiveVersion) => {
+      syncAboutPanelVersion(app, effectiveVersion, shellVersion);
+    });
+  });
   bus.on("computer.failed", (reason) => {
     if (reason && healthWatchdog.isObserving()) {
       void healthWatchdog.recordCrash("computer-daemon", reason);
@@ -1145,9 +1245,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   try {
     await host.start();
     if (lifecycle.shouldAbortStart()) return;
+    const effectiveAppVersion = await activeAppVersion();
+    syncAboutPanelVersion(app, effectiveAppVersion, shellVersion);
     // Uptime since process start, to see where launch time goes.
     log.info("desktop.started", {
       version: VERSION,
+      appVersion: effectiveAppVersion,
       background,
       readyMs: readyAt,
       startedMs: Math.round(process.uptime() * 1000),
@@ -1207,14 +1310,13 @@ function daemonExecutable(): string {
       : "linger-computer-daemon";
   if (process.env.LINGER_COMPUTER_DAEMON)
     return path.resolve(process.env.LINGER_COMPUTER_DAEMON);
+  return path.join(shellComputerDirectory(), name);
+}
+
+function shellComputerDirectory(): string {
   return app.isPackaged
-    ? path.join(process.resourcesPath, "computer", name)
-    : path.join(
-        here,
-        "../computer",
-        `${process.platform}-${process.arch}`,
-        name,
-      );
+    ? path.join(process.resourcesPath, "computer")
+    : path.join(here, "../computer", `${process.platform}-${process.arch}`);
 }
 
 // Shell-bundled computer tools (CuaDriver.app, Playwright, QuickJS). Kept in
@@ -1248,15 +1350,31 @@ function isLoopbackOrigin(origin: string): boolean {
 
 function electronPower(): PowerApi {
   return {
+    closedLidHelper: closedLidHelper(
+      process.platform,
+      shellComputerDirectory(),
+    ),
     block: () => powerSaveBlocker.start("prevent-app-suspension"),
     unblock: (id) => powerSaveBlocker.stop(id),
     onPowerEvent: (listener) => {
       const suspend = (): void => listener("suspend");
       const resume = (): void => listener("resume");
+      const ac = (): void => listener("on-ac");
+      const battery = (): void => listener("on-battery");
+      const lock = (): void => listener("lock-screen");
+      const unlock = (): void => listener("unlock-screen");
       powerMonitor.on("suspend", suspend);
+      powerMonitor.on("on-ac", ac);
+      powerMonitor.on("on-battery", battery);
+      powerMonitor.on("lock-screen", lock);
+      powerMonitor.on("unlock-screen", unlock);
       powerMonitor.on("resume", resume);
       return () => {
         powerMonitor.off("suspend", suspend);
+        powerMonitor.off("on-ac", ac);
+        powerMonitor.off("on-battery", battery);
+        powerMonitor.off("lock-screen", lock);
+        powerMonitor.off("unlock-screen", unlock);
         powerMonitor.off("resume", resume);
       };
     },
@@ -1320,6 +1438,18 @@ async function daemonEnv(
   const kitFeedUrl = process.env.LINGER_LOCALMODELS_KIT_FEED_URL?.trim();
   if (kitFeedUrl) {
     env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
+  }
+  const kitAutoUpdate = process.env.LINGER_LOCALMODELS_KIT_AUTO_UPDATE?.trim();
+  if (kitAutoUpdate) {
+    env.LINGER_LOCALMODELS_KIT_AUTO_UPDATE = kitAutoUpdate;
+  }
+  const kitUpdateChannel = process.env[ENV_LOCALMODELS_UPDATE_CHANNEL]?.trim();
+  if (kitUpdateChannel) {
+    env[ENV_LOCALMODELS_UPDATE_CHANNEL] = kitUpdateChannel;
+  }
+  const desktopUpdateChannel = process.env[ENV_DESKTOP_UPDATE_CHANNEL]?.trim();
+  if (desktopUpdateChannel) {
+    env[ENV_DESKTOP_UPDATE_CHANNEL] = desktopUpdateChannel;
   }
   if (toolsNodePath) env.LINGER_TOOLS_NODE_PATH = toolsNodePath;
   const toolsDir = computerToolsDirectory();

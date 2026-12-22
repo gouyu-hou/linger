@@ -5,6 +5,7 @@ import {
   RunnerOperationInputError,
   RunnerGatewayError,
   type RunnerCapacityPermit,
+  type RunnerOperationEvent,
 } from "./runner-operation.js";
 import { codexAgentInstructions } from "../codex-agent-instructions.js";
 import type { InstructionTier } from "../prompt/instruction-tier.js";
@@ -17,6 +18,7 @@ import type {
   AgentProvider,
   AgentRun,
   ExecutionSpec,
+  ProviderPresencePrepareOptions,
   ProviderRunContext,
   ProviderSessionOptions,
   ProviderSteerAck,
@@ -50,7 +52,6 @@ import type {
   OpaqueObject,
   ProviderPrepareRunContext,
   RuntimeConfig,
-  RunEvent as WireRunEvent,
   SessionOptions,
 } from "@linger/wire-contracts/runner-gateway/types";
 
@@ -480,8 +481,8 @@ export class RemoteRuntimeProvider implements AgentProvider {
     const { cliRunContext, ...input } = agentInput;
     const mutableSession = requireOpaqueObject(session, "session");
     let operation: RunnerOperation;
-    let iterator: AsyncIterator<WireRunEvent>;
-    let first: IteratorResult<WireRunEvent>;
+    let iterator: AsyncIterator<RunnerOperationEvent>;
+    let first: IteratorResult<RunnerOperationEvent>;
     const signal = AbortSignal.any([
       this.#closed.signal,
       ...(spec.signal ? [spec.signal] : []),
@@ -759,9 +760,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
 
   async #firstRunEvent(
     operation: RunnerOperation,
-    iterator: AsyncIterator<WireRunEvent>,
+    iterator: AsyncIterator<RunnerOperationEvent>,
     signal: AbortSignal,
-  ): Promise<IteratorResult<WireRunEvent>> {
+  ): Promise<IteratorResult<RunnerOperationEvent>> {
     let onAbort: (() => void) | undefined;
     const canceled = new Promise<never>((_, reject) => {
       onAbort = () => {
@@ -838,14 +839,24 @@ export class RemoteRuntimeProvider implements AgentProvider {
 
   /**
    * Advisory and never throws: after a real input was accepted, ask the Daemon
-   * to resume this Codex thread in parallel with the Run claim and run.start.
-   * Without an accepted input, or without a thread, nothing is sent.
+   * to prepare this Codex or Antigravity Runtime in parallel with the Run claim
+   * and run.start. When a pre-prepare hook is configured for Antigravity, wait
+   * for it so the prestarted process sees the same CLI environment as run.start.
    */
   prepareForAcceptedInput(
     session: RuntimeSession,
     options: { readonly acceptedInputSinceMs: number },
   ): void {
-    this.#prepare(session, "accepted_input", options.acceptedInputSinceMs);
+    const beforePrepare =
+      this.#runtime.type === "antigravity"
+        ? this.#beforePresencePrepare
+        : undefined;
+    this.#prepareWithHook(
+      session,
+      "accepted_input",
+      beforePrepare,
+      options.acceptedInputSinceMs,
+    );
   }
 
   /**
@@ -858,24 +869,43 @@ export class RemoteRuntimeProvider implements AgentProvider {
    * so the prestarted process matches the first Run's environment; a Run that
    * started meanwhile owns the process, so nothing is sent then.
    */
-  prepareForPresence(session: RuntimeSession): void {
-    const beforePrepare = this.#beforePresencePrepare;
+  prepareForPresence(
+    session: RuntimeSession,
+    options?: ProviderPresencePrepareOptions,
+  ): void {
+    this.#prepareWithHook(
+      session,
+      "room_presence",
+      this.#beforePresencePrepare,
+      undefined,
+      options,
+    );
+  }
+
+  #prepareWithHook(
+    session: RuntimeSession,
+    source: "accepted_input" | "room_presence",
+    beforePrepare: ((signal: AbortSignal) => Promise<void>) | undefined,
+    acceptedInputSinceMs?: number,
+    presenceOptions?: ProviderPresencePrepareOptions,
+  ): void {
     if (!beforePrepare) {
-      this.#prepare(session, "room_presence");
+      this.#prepare(session, source, acceptedInputSinceMs, presenceOptions);
       return;
     }
     const skip = (reason: string) =>
       this.#logger?.log("info", "runner.provider.prepare_skipped", {
-        source: "room_presence",
+        source,
         reason,
       });
     beforePrepare(this.#closed.signal).then(
       () => {
+        if (this.#closed.signal.aborted) return;
         if (this.#activeOperations.size > 0) {
           skip("run_active");
           return;
         }
-        this.#prepare(session, "room_presence");
+        this.#prepare(session, source, acceptedInputSinceMs, presenceOptions);
       },
       // The error is not logged: it may carry credential data.
       () => {
@@ -888,14 +918,17 @@ export class RemoteRuntimeProvider implements AgentProvider {
     session: RuntimeSession,
     source: "accepted_input" | "room_presence",
     acceptedInputSinceMs?: number,
+    presenceOptions?: ProviderPresencePrepareOptions,
   ): void {
     let prepared: SentProviderPrepare | string;
     try {
-      // Claude, Pi, and Antigravity are prepared only for Room presence, where no input is waiting.
+      // Claude and Pi are prepared only for Room presence, where no input is waiting.
       prepared =
-        source === "accepted_input" && this.#runtime.type !== "codex"
+        source === "accepted_input" &&
+        this.#runtime.type !== "codex" &&
+        this.#runtime.type !== "antigravity"
           ? "runtime_unsupported"
-          : this.#sendProviderPrepare(session);
+          : this.#sendProviderPrepare(session, presenceOptions);
     } catch (error) {
       prepared = error instanceof Error ? error.message : String(error);
     }
@@ -906,10 +939,13 @@ export class RemoteRuntimeProvider implements AgentProvider {
       });
       return;
     }
+    const warmPrefix =
+      presenceOptions?.warmPrefix === true && this.#runtime.type === "pi";
     this.#logger?.log("info", "runner.provider.prepare_sent", {
       prepareId: prepared.prepareId,
       executionContextKey: prepared.executionContextKey,
       source,
+      ...(warmPrefix ? { warmPrefix: true } : {}),
       ...(acceptedInputSinceMs !== undefined
         ? {
             acceptToPrepareMs: Math.max(
@@ -930,7 +966,10 @@ export class RemoteRuntimeProvider implements AgentProvider {
    * materialized. Antigravity warms its ACP server for both blank and resumed
    * rooms without creating a conversation ahead of the first Run.
    */
-  #sendProviderPrepare(session: RuntimeSession): SentProviderPrepare | string {
+  #sendProviderPrepare(
+    session: RuntimeSession,
+    presenceOptions?: ProviderPresencePrepareOptions,
+  ): SentProviderPrepare | string {
     const target = this.#target;
     const executionContextKey = target.executionContextKey;
     const runtime = this.#runtime.type;
@@ -966,6 +1005,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
         session: structuredClone(retained),
         contextViewRef: this.#contextRunResources.currentContextViewRef(),
         runContext: this.#runAuthorization(),
+        ...(presenceOptions?.warmPrefix && runtime === "pi"
+          ? { warmPrefix: true }
+          : {}),
       },
     );
     if (!prepared) return "computer_unavailable";
@@ -1063,7 +1105,7 @@ class RemoteAgentRun implements AgentRun {
     onHumanInteraction?: (request: OpaqueObject) => Promise<void>;
     onPermissionReview?: (request: OpaqueObject) => void;
     onStopHook?: (request: OpaqueObject) => void;
-    iterator: AsyncIterator<WireRunEvent>;
+    iterator: AsyncIterator<RunnerOperationEvent>;
     turnId: string;
     processReused?: boolean;
     dispatchedAtUnixMs?: number;
@@ -1086,11 +1128,12 @@ class RemoteAgentRun implements AgentRun {
     this.#streamAbortController.signal.addEventListener(
       "abort",
       () => {
-        const reason =
-          this.#streamAbortController.signal.reason === "cancelled"
-            ? "cancelled"
-            : "run stream aborted";
-        void this.#cancelOperation(reason).catch(() => undefined);
+        const { reason } = this.#streamAbortController.signal;
+        void this.#cancelOperation(
+          reason === "cancelled" || reason === "user_stop"
+            ? reason
+            : "run stream aborted",
+        ).catch(() => undefined);
       },
       { once: true },
     );
@@ -1112,8 +1155,8 @@ class RemoteAgentRun implements AgentRun {
     return this.#result;
   }
 
-  cancel(): void {
-    this.#streamAbortController.abort("cancelled");
+  cancel(reason?: "user_stop"): void {
+    this.#streamAbortController.abort(reason ?? "cancelled");
   }
 
   async respond(
@@ -1235,7 +1278,7 @@ const localRunFailure = (
 };
 
 const mapRunEvents = async function* (
-  iterator: AsyncIterator<WireRunEvent>,
+  iterator: AsyncIterator<RunnerOperationEvent>,
   onHumanInteraction?: (request: OpaqueObject) => Promise<void>,
   onPermissionReview?: (request: OpaqueObject) => void,
   onStopHook?: (request: OpaqueObject) => void,
@@ -1279,7 +1322,7 @@ const mapRunEvents = async function* (
   }
 };
 
-const toRunEvent = (event: WireRunEvent): RunEvent | null => {
+const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
   switch (event.type) {
     case "human_interaction.requested":
       throw new Error(
@@ -1289,12 +1332,15 @@ const toRunEvent = (event: WireRunEvent): RunEvent | null => {
       throw new Error("Local Runtime emitted run.started twice");
     case "status.changed":
       if (event.status === "queued") {
-        if (event.stage !== undefined && event.stage !== "loading_local_model")
-          return null;
+        const stage = "stage" in event ? event.stage : undefined;
+        const queueAhead =
+          "queue_ahead" in event ? event.queue_ahead : undefined;
+        if (stage !== undefined && stage !== "loading_local_model") return null;
         return {
           type: event.type,
           status: event.status,
-          ...(event.stage === undefined ? {} : { stage: event.stage }),
+          ...(stage === undefined ? {} : { stage }),
+          ...(queueAhead === undefined ? {} : { queueAhead }),
         };
       }
       if (event.status === "working") {
@@ -1325,12 +1371,18 @@ const toRunEvent = (event: WireRunEvent): RunEvent | null => {
         ...(event.content === undefined
           ? {}
           : { content: event.content.map((block) => ({ ...block })) }),
+        ...(event.progress === undefined
+          ? {}
+          : { progress: { ...event.progress } }),
       };
     case "activity.updated":
       return {
         type: event.type,
         activityId: event.activity_id,
         detail: event.detail,
+        ...(event.progress === undefined
+          ? {}
+          : { progress: { ...event.progress } }),
       };
     case "activity.finished":
       return {

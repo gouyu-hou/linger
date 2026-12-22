@@ -17,6 +17,7 @@ import {
 import {
   type AgentInput,
   type AgentProvider,
+  type ProviderPresencePrepareOptions,
   type ProviderSessionOptions,
   type ProviderRunContext,
   type RuntimeSession,
@@ -478,6 +479,7 @@ async function activateContextRuntime<TRuntimeSettings>(
       connectedApps,
       connectedAppKeys,
       connectableAppKeys,
+      webSearchKeyBackends,
     } = await resolveActivationInputs({
       options,
       request,
@@ -502,6 +504,7 @@ async function activateContextRuntime<TRuntimeSettings>(
         connectedApps,
         connectedAppKeys,
         connectableAppKeys,
+        webSearchKeyBackends,
         instructionTier,
         shellDialect,
       ),
@@ -617,6 +620,7 @@ async function resolveActivationInputs<TRuntimeSettings>({
   readonly connectedApps: boolean | undefined;
   readonly connectedAppKeys: readonly string[];
   readonly connectableAppKeys: readonly string[];
+  readonly webSearchKeyBackends: readonly string[];
 }> {
   const agentResourcesResolver = options.agentResourcesResolver;
   const mcpContextResolver = options.mcpContextResolver;
@@ -624,6 +628,7 @@ async function resolveActivationInputs<TRuntimeSettings>({
   let connectedApps: boolean | undefined;
   let connectedAppKeys: readonly string[] = [];
   let connectableAppKeys: readonly string[] = [];
+  let webSearchKeyBackends: readonly string[] = [];
   const readAgentResources = async (resolveSignal: AbortSignal) => {
     const resourcesResolveStartedAt = performance.now();
     const current = await agentResourcesResolver!.resolve({
@@ -636,6 +641,7 @@ async function resolveActivationInputs<TRuntimeSettings>({
     connectedApps = current.connectedApps;
     connectedAppKeys = current.connectedAppKeys;
     connectableAppKeys = current.connectableAppKeys;
+    webSearchKeyBackends = current.webSearchKeyBackends ?? [];
     return current;
   };
   let executionResources: ExecutionResources | undefined;
@@ -690,6 +696,7 @@ async function resolveActivationInputs<TRuntimeSettings>({
     connectedApps,
     connectedAppKeys,
     connectableAppKeys,
+    webSearchKeyBackends,
   };
 }
 
@@ -725,18 +732,21 @@ const instructedAgent = <TRuntimeSettings>(
   connectedApps: boolean | undefined,
   connectedAppKeys: readonly string[],
   connectableAppKeys: readonly string[],
+  webSearchKeyBackends: readonly string[],
   instructionTier: InstructionTier,
   shellDialect?: ShellDialect,
 ): AgentDefinition => {
   const instructed =
     request.renderDeveloperInstructions &&
     (connectedApps !== undefined ||
+      webSearchKeyBackends.length > 0 ||
       instructionTier !== "full" ||
       isWindowsShellDialect(shellDialect))
       ? request.renderDeveloperInstructions({
           connectedApps: connectedApps ?? true,
           connectedAppKeys,
           connectableAppKeys,
+          ...(webSearchKeyBackends.length > 0 ? { webSearchKeyBackends } : {}),
           instructionTier,
           ...(isWindowsShellDialect(shellDialect) ? { shellDialect } : {}),
         })
@@ -1441,9 +1451,17 @@ class SynchronizedContextProvider implements AgentProvider {
     }
   }
 
-  prepareForPresence(session: RuntimeSession): void {
-    if (!this.#healthSignal.aborted)
-      this.#provider.prepareForPresence?.(session);
+  prepareForPresence(
+    session: RuntimeSession,
+    options?: ProviderPresencePrepareOptions,
+  ): void {
+    if (!this.#healthSignal.aborted) {
+      if (options !== undefined) {
+        this.#provider.prepareForPresence?.(session, options);
+      } else {
+        this.#provider.prepareForPresence?.(session);
+      }
+    }
   }
 
   async createSession(
@@ -1538,9 +1556,9 @@ class SynchronizedContextProvider implements AgentProvider {
           healthSignal.removeEventListener("abort", onHealthFailure);
         }
       },
-      cancel: () => {
+      cancel: (reason?: "user_stop") => {
         healthSignal.removeEventListener("abort", onHealthFailure);
-        run.cancel();
+        run.cancel(reason);
       },
     });
     this.#sourceRuns.set(synchronizedRun, run);

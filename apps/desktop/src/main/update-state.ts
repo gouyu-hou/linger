@@ -47,6 +47,18 @@ export interface MergeUpdateStateInput {
   readonly hasCustomV2Feed: boolean;
 }
 
+const LOCALMODELS_MODULE_IDS = new Set<string>([
+  "localmodels",
+  "localmodels-python",
+]);
+
+function isLocalmodelsOnlyModules(modules: readonly string[]): boolean {
+  return (
+    modules.length > 0 &&
+    modules.every((mod) => LOCALMODELS_MODULE_IDS.has(mod))
+  );
+}
+
 /**
  * Merges Shell updater, V2 BundleUpdater, and V2 ReleaseOrchestrator states
  * into one canonical `DesktopUpdateState` used by both IPC and the Tray menu.
@@ -61,6 +73,9 @@ export function mergeDesktopUpdateState({
   if (ACTIVE_SHELL_UPDATE_KINDS.has(shellState.kind)) return shellState;
 
   if (orchestratorState?.kind === "ready") {
+    if (orchestratorState.diff.scope === "localmodels") {
+      return { kind: "idle" };
+    }
     return {
       kind: "ready",
       version: orchestratorState.version,
@@ -69,6 +84,9 @@ export function mergeDesktopUpdateState({
     };
   }
   if (orchestratorState?.kind === "waiting") {
+    if (orchestratorState.diff.scope === "localmodels") {
+      return { kind: "idle" };
+    }
     return {
       kind: "waiting",
       version: orchestratorState.version,
@@ -77,6 +95,9 @@ export function mergeDesktopUpdateState({
     };
   }
   if (orchestratorState?.kind === "applying") {
+    if (orchestratorState.diff.scope === "localmodels") {
+      return { kind: "idle" };
+    }
     return {
       kind: "installing",
       version: orchestratorState.version,
@@ -86,9 +107,14 @@ export function mergeDesktopUpdateState({
   }
 
   if (bundleState?.kind === "downloading") {
+    if (isLocalmodelsOnlyModules(bundleState.changedModules)) {
+      return { kind: "idle" };
+    }
+    const appModules = bundleState.changedModules.filter(
+      (m) => !LOCALMODELS_MODULE_IDS.has(m),
+    );
     const onlyWeb =
-      bundleState.changedModules.length > 0 &&
-      bundleState.changedModules.every((m) => m === "web");
+      appModules.length > 0 && appModules.every((m) => m === "web");
     return {
       kind: "downloading",
       version: bundleState.version,
@@ -100,7 +126,39 @@ export function mergeDesktopUpdateState({
       },
     };
   }
+  if (bundleState?.kind === "staged") {
+    if (isLocalmodelsOnlyModules(bundleState.changedModules)) {
+      return { kind: "idle" };
+    }
+    if (!orchestratorState) {
+      const appModules = bundleState.changedModules.filter(
+        (m) => !LOCALMODELS_MODULE_IDS.has(m),
+      );
+      const onlyWeb =
+        appModules.length > 0 && appModules.every((m) => m === "web");
+      return {
+        kind: "ready",
+        version: bundleState.version,
+        scope: onlyWeb ? "web" : "backend",
+        action: onlyWeb ? "reload-page" : "restart-services",
+      };
+    }
+    // Bridge the brief async handoff while ReleaseOrchestrator.onBundleStaged
+    // reads the staged descriptor from disk so we never flash a transient
+    // `idle` ("up to date") or expose `ready` before `applyStaged()` can run.
+    // Only bridge from `idle` so a `rolled_back` state (e.g. manual recovery)
+    // is never masked behind `checking`.
+    if (orchestratorState.kind === "idle") {
+      return { kind: "checking" };
+    }
+  }
   if (bundleState?.kind === "shell-required") {
+    if (shellState.kind === "checking") {
+      return { kind: "checking" };
+    }
+    if (shellState.kind === "failed") {
+      return shellState;
+    }
     return {
       kind: "available",
       version: bundleState.minShellVersion,
@@ -129,6 +187,37 @@ export function mergeDesktopUpdateState({
   return { kind: "idle" };
 }
 
+/**
+ * Coordinates an update check through a single decision source. When
+ * `bundleUpdater` actively manages local V2 updates, it inspects signed
+ * `app-manifest.json` first and triggers `updater` only if a full Shell
+ * upgrade is required or no Schema 3 manifest exists on the stable feed.
+ * Otherwise falls back directly to `updater.check()`.
+ */
+export async function checkDesktopUpdates({
+  updater,
+  bundleUpdater,
+}: {
+  readonly updater: {
+    check(): Promise<void>;
+  };
+  readonly bundleUpdater?: {
+    shouldManageUpdates?(): Promise<boolean> | boolean;
+    check(): Promise<void>;
+  };
+}): Promise<void> {
+  if (bundleUpdater) {
+    const managed = bundleUpdater.shouldManageUpdates
+      ? await bundleUpdater.shouldManageUpdates()
+      : false;
+    if (managed) {
+      await bundleUpdater.check();
+      return;
+    }
+  }
+  await updater.check();
+}
+
 /** Dispatches an update-install action across shell updater, V2 orchestrator, and shell-required download fallback. */
 export async function installDesktopUpdate({
   updater,
@@ -139,6 +228,8 @@ export async function installDesktopUpdate({
     state(): UpdateState;
     install(): Promise<void>;
     openDownloadPage(minShellVersion: string): Promise<void>;
+    check?(): Promise<void>;
+    canSelfUpdate?(): boolean;
   };
   readonly orchestrator?: {
     state(): OrchestratorState;
@@ -146,9 +237,14 @@ export async function installDesktopUpdate({
   };
   readonly bundleUpdater?: {
     state(): BundleUpdaterState;
+    shouldManageUpdates?(): Promise<boolean> | boolean;
+    check?(): Promise<void>;
   };
 }): Promise<void> {
   const shellKind = updater.state().kind;
+  if (shellKind === "downloading") {
+    return;
+  }
   const shellOwnsInstall =
     shellKind === "available" ||
     shellKind === "ready" ||
@@ -163,8 +259,38 @@ export async function installDesktopUpdate({
     await orchestrator!.applyStaged();
     return;
   }
+  if (shellKind === "checking" || shellKind === "failed") {
+    return;
+  }
   const bundleState = bundleUpdater?.state();
   if (bundleState?.kind === "shell-required") {
+    if (shellKind === "idle" && updater.canSelfUpdate?.() && updater.check) {
+      await checkDesktopUpdates({
+        updater: { check: () => updater.check!() },
+        ...(bundleUpdater?.check
+          ? {
+              bundleUpdater: {
+                ...(bundleUpdater.shouldManageUpdates
+                  ? {
+                      shouldManageUpdates: () =>
+                        bundleUpdater.shouldManageUpdates!(),
+                    }
+                  : {}),
+                check: () => bundleUpdater.check!(),
+              },
+            }
+          : {}),
+      });
+      const nextBundleState = bundleUpdater?.state();
+      if (
+        updater.state().kind !== "idle" ||
+        nextBundleState?.kind !== "shell-required"
+      ) {
+        return;
+      }
+      await updater.openDownloadPage(nextBundleState.minShellVersion);
+      return;
+    }
     await updater.openDownloadPage(bundleState.minShellVersion);
     return;
   }

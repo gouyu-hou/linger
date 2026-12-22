@@ -34,32 +34,47 @@ checker from the repository root (see
 node .agents/skills/linger-release/scripts/check-release-plan.mjs
 ```
 
-It classifies changes since the previous release into a full Desktop Shell
-installer (`desktop-vX.Y.Z`) or a `2+1` incremental App Bundle update
-(`app-vX.Y.Z`), computes which bundles rebuild, checks for `min_shell_version`
-gaps or irreversible SQL migrations, and picks the next conflict-free version.
+It classifies changes since the previous release into a shell-upgrade release
+(bumping `compat.minShellVersion`) or a `2+1` incremental-compatible release
+(inheriting `compat.minShellVersion`), computes which bundles rebuild, checks
+for `min_shell_version` gaps or irreversible SQL migrations, and picks the next
+conflict-free unified `desktop-vX.Y.Z` version.
 
 ### Versioning policy (patch-first global monotonicity)
 
-Until the team explicitly cuts a milestone minor bump, **both** full Desktop
-Shell installers (`desktop-vX.Y.Z`) and `2+1` incremental App Bundle releases
-(`app-vX.Y.Z`) increment the **patch** digit (`Z`) in a single globally
+Every public stable Linger release ships as **one unified `Latest` GitHub
+Release** (`desktop-vX.Y.Z`) containing both fresh 3-platform full installers
+and changed `2+1` incremental App Bundles (`app-manifest.json(.sig)` +
+`*.tar.zst`). Standalone `app-v* [Pre-release]` releases are restricted to
+prerelease channels (`beta` / `canary`).
+
+Until the team explicitly cuts a milestone minor bump, every stable release
+(`desktop-vX.Y.Z`) increments the **patch** digit (`Z`) in a single globally
 monotonic sequence:
 
-- **Never reuse the same `X.Y.Z` across `desktop-v*` and `app-v*`**. For
-  example, after `desktop-v0.2.2`, the next incremental release must be
-  `app-v0.2.3`, and the following full shell release must be `desktop-v0.2.4`.
-  Reusing a version fails `scripts/ci/changelog.mjs` validation (duplicate
-  version entry) and breaks client `compareVersions(target, current) <= 0`
-  update checks.
-- **Explicit `min_shell_version` when crossing a newer shell**: When an
-  `app-vX.Y.Z` release depends on IPC or shell behavior introduced in a newer
-  `desktop-vA.B.C`, dispatch
-  [`.github/workflows/app-release.yml`](../.github/workflows/app-release.yml)
-  with `min_shell_version=A.B.C` and `publish=true`.
+- **Never reuse any previously shipped `X.Y.Z`** (including historical
+  `app-v*` tags). Reusing a version fails `scripts/ci/changelog.mjs` validation
+  (duplicate version entry) and breaks client
+  `compareVersions(target, current) <= 0` update checks.
+- **Automatic `min_shell_version` with manual override**:
+  [`.github/workflows/desktop-release.yml`](../.github/workflows/desktop-release.yml)
+  automatically bumps `compat.minShellVersion` to `<X.Y.Z>` when shell files
+  changed since the previous `minShellVersion`, and inherits the previous
+  `minShellVersion` otherwise (including when `apps/desktop/distribution/*.json`
+  changes only `localmodelsTool` / `pythonRuntime` / `runtimeBaselines` pins
+  without touching `nativeSources`, `voiceTools`, or other shell pins) so
+  compatible installed clients take lightweight 3+1 incremental updates instead
+  of downloading full installers.
+  Dispatch `desktop-release.yml` manually with `min_shell_version=A.B.C` and
+  `publish=true` if you need to override it.
+- **Legacy `0.2.4` cutover switch (`--sync-channel-stable`)**: During the 1-2
+  transition releases after switching `stable` clients to
+  `releases/latest/download/app-manifest.json`, pass `--sync-channel-stable` to
+  `scripts/ci/desktop-release.sh publish desktop-vX.Y.Z` so the temporary
+  `channel-stable` pointer is refreshed after the draft release goes live.
 - **Never tag or publish QA builds**: Private test packages must use
-  `workflow_dispatch` with `publish=false` (artifacts only; no Git tag or
-  GitHub Release).
+  `workflow_dispatch` on `desktop-release.yml` with `publish=false` (artifacts
+  only; no Git tag, no GitHub Release, and no `2+1` bundle publish).
 
 Stable releases use a two-stage Draft → Publish flow so release subscribers and
 auto-updating clients never see placeholder notes before the final release notes
@@ -100,12 +115,16 @@ scripts/ci/desktop-release.sh publish desktop-v0.16.36 --notes-file notes.md
 ## How the workflow runs
 
 The workflow runs for `desktop-v*` tags and from Actions → Desktop release →
-Run workflow. `prepare` validates the version and stops before building when
-an official `simplexai-labs/linger` publish lacks the required macOS signing,
-notarization, or update-manifest secrets. Its `build` (`darwin-arm64`,
-`linux-x64`) and `build-win32` (`win32-x64`) jobs run on `ubuntu-24.04` (the
-macOS and Windows runners have no Docker), pull the prebuilt `dmgtool` and
-`wintool` images from GHCR (published by
+Run workflow. `prepare` validates the version, `min_shell_version`,
+`rollout_percent`, changelog entry (`docs/changelog/releases.json`), and
+signing/update secrets before fan-out. When `publish=true`, `plan-bundles` and
+three parallel `2+1` bundle jobs (`build-bundle-web`,
+`build-bundle-node-native-deps`, `build-bundle-backend`, sharing
+[`.github/actions/app-bundle-build`](../.github/actions/app-bundle-build/action.yml)
+with `app-release.yml`) run alongside the three installer builds (`build` and
+`build-win32`), which run on `ubuntu-24.04` (the macOS and Windows runners have
+no Docker), pull the prebuilt `dmgtool` and `wintool` images from GHCR
+(published by
 [`.github/workflows/desktop-packaging-images.yml`](../.github/workflows/desktop-packaging-images.yml)
 whenever a packaging Dockerfile changes, with automatic fallback to local
 `docker build`), notarize and staple `Linger.app` (`Contents/CodeResources`)
@@ -163,14 +182,18 @@ runs):
 None of the smoke jobs starts full Linger services, uses model credentials,
 downloads model weights, or verifies the graphical installer, model inference,
 restart persistence, or uninstallation. `release` requires `macos-smoke`,
-`linux-smoke`, and `windows-smoke` to pass, downloads every
-`Linger-<version>-*` artifact plus `macos-arm64.sha256`, `linux-x64.sha256`,
-and `windows-setup.sha256`, verifies all three handoff digest files with
-`sha256sum -c` before removing them, signs the update manifest, writes
-`SHA256SUMS.txt`, and creates the GitHub Release (as a draft for stable tags or
-published prerelease for hyphenated tags; reruns upload files to an existing
-release with `--clobber`). A manual run creates a release only with `publish`
-set, and a `publish=false` run still executes all three smoke jobs.
+`linux-smoke`, `windows-smoke`, `plan-bundles`, and every scheduled `2+1`
+bundle build to pass, downloads every `Linger-<version>-*` artifact plus
+`macos-arm64.sha256`, `linux-x64.sha256`, and `windows-setup.sha256`, verifies
+all three handoff digest files with `sha256sum -c` before removing them, signs
+both the legacy Schema 2 `manifest.json` and the unified Schema 3
+`app-manifest.json` (with embedded `shell.packages` and changed `2+1`
+`.tar.zst` bundles; skipped cleanly on forks without `DESKTOP_UPDATE_KEY_PEM`),
+writes `SHA256SUMS.txt`, and creates ONE unified GitHub Release (as a draft for
+stable tags or published prerelease for hyphenated tags; reruns upload files to
+an existing release with `--clobber`). A manual run creates a release only with
+`publish` set, and a `publish=false` run skips `2+1` bundle jobs while still
+executing all three smoke jobs.
 
 The release goes to `RELEASE_REPO`, `simplexai-labs/linger` by default:
 
@@ -183,6 +206,68 @@ The release goes to `RELEASE_REPO`, `simplexai-labs/linger` by default:
   repository, so the release creates `desktop-v<version>` in
   simplexai-labs/linger at that repository's default branch, and its notes
   name only the version.
+
+### Automated `localmodels` pin bumps and build-time override
+
+Two workflows automate `localmodels` version pins using
+[`scripts/ci/localmodels-pin-resolve.mjs`](../scripts/ci/localmodels-pin-resolve.mjs),
+which verifies the upstream Schema v2 `manifest.json` and `manifest.json.sig`
+against the pinned Ed25519 public key (`localmodels-ed25519-2026-01`):
+
+- **Automated pin-bump PR ([`.github/workflows/bump-localmodels-pin.yml`](../.github/workflows/bump-localmodels-pin.yml))**:
+  Dispatch manually with `version` (PEP 440, e.g. `0.2.5`), optional
+  `allow_prerelease` (default `false`), optional `allow_script_body_changes`
+  (default `false`), and `base_branch` (default `main`). The workflow verifies
+  the Ed25519 signature over `manifest.json` (authenticating kit/runtime archive
+  digests and compatibility metadata), cross-checks unsigned origin files
+  (`release.json` and `scripts/installs/stack.{sh,ps1}`) against the signed
+  manifest, and fails closed if any line in `stack.sh`/`stack.ps1` outside
+  `# >>> release pin` or `# >>> bootstrap targets` changed unless
+  `allow_script_body_changes=true`. It updates all 11 pinned files, runs
+  `distribution.test.ts`, `TestDesktopKitInstallsRuntimesTheDaemonAccepts`, and
+  Prettier, and opens or updates `chore/bump-localmodels-<version>` (suffixed
+  with the sanitized base branch when `base_branch != main`). Configure the
+  optional `LINGER_PR_BOT_TOKEN` secret so pushed PRs trigger `on: pull_request`
+  CI automatically; without it, the workflow falls back to `GITHUB_TOKEN` and
+  notes in the job summary to close and reopen the PR to start CI.
+- **Build-time verified override (`desktop-release.yml`)**: Manual
+  `workflow_dispatch` runs of `desktop-release.yml` accept optional
+  `localmodels_version` (default empty) and `allow_prerelease_localmodels`
+  (default `false`, fail-closed). When `localmodels_version` is set, `prepare`
+  reads `apps/computer/package.json`'s daemon version, fetches **only** the
+  Ed25519-signed `manifest.json` and `manifest.json.sig` (never unsigned
+  `release.json`, `stack.sh`, or `stack.ps1`), enforces both
+  `minLingerVersion <= version <= maxLingerVersion` and
+  `minDaemonVersion <= daemon_version`, overlays
+  `apps/desktop/distribution/*.json` in `prepare` to run
+  `go test ./internal/provider/native -run TestDesktopKitInstallsRuntimesTheDaemonAccepts -count=1`
+  against Daemon `MinimumVersions` before fan-out, and uploads only the signed
+  `manifest.json(.sig)` plus `manifest_sha256` and
+  `localmodels_distributions_changed` to `build`, `build-win32`, and
+  `plan-bundles`. Each downstream job re-verifies the digest, Ed25519
+  signature, Linger range, and daemon version before updating
+  `apps/desktop/distribution/*.json`:
+  - `build` and `build-win32` run `desktop-build` (`fetch-kit`, `compile`,
+    `package`), where `apps/desktop/build.mjs` generates
+    `dist/seed/seed-manifest.json` with `distributionsFromFs: true` so the
+    Shell baseline records the overlaid `localmodels` and `localmodels-python`
+    pins while keeping Git `HEAD` hashes for `web`, `backend`, and
+    `node-native-deps`.
+  - `plan-bundles` invokes `build-app-bundles.mjs --mode plan --distributions-from-fs`
+    so the published Schema 3 `app-manifest.json` embeds the overridden
+    external `bundles.localmodels` and `bundles["localmodels-python"]` pins
+    without invalidating unchanged `web`/`backend`/`node-native-deps` bundles.
+    When `min_shell_version=auto` and `localmodels_distributions_changed=true`,
+    3+1-capable baselines (whose previous `app-manifest.json` already contains
+    `bundles.localmodels`) inherit `min_shell_version` for incremental
+    `localmodels` hot-swaps, whereas legacy pre-3+1 baselines bump
+    `min_shell_version` to the new release version; explicit SemVer
+    `min_shell_version` overrides are always preserved.
+  - Tag-triggered `desktop-v*` releases and manual runs with empty
+    `localmodels_version` leave committed pins untouched. `app-release.yml`
+    handles prerelease (`beta`/`canary`) incremental App Bundles using
+    committed repository pins and does not expose a build-time
+    `localmodels_version` override input.
 
 simplexai-labs/linger is public, and so are its workflow logs and release
 notes. The bundled archives come from the assets of the
@@ -204,7 +289,7 @@ that runs the workflow:
 | `MACOS_DEVELOPER_ID_P12_BASE64` | secret               | official publish                          | Base64 of the Developer ID `.p12`. Required when publishing to `simplexai-labs/linger`; optional on forks or `publish=false` runs (ad-hoc signed without it).                                                                                     |
 | `MACOS_DEVELOPER_ID_PASSWORD`   | secret               | with the `.p12`                           | Password of that `.p12`.                                                                                                                                                                                                                          |
 | `MACOS_NOTARY_KEY_JSON`         | secret               | official publish                          | App Store Connect API key JSON; needs the Developer ID. Required when publishing to `simplexai-labs/linger`; optional on forks or `publish=false` runs.                                                                                           |
-| `DESKTOP_UPDATE_KEY_PEM`        | secret               | official publish                          | Ed25519 private key (PEM) that signs `manifest.json`. Required when publishing to `simplexai-labs/linger`; on forks without it the release has no manifest and installed apps are not offered it.                                                 |
+| `DESKTOP_UPDATE_KEY_PEM`        | secret               | official publish                          | Ed25519 private key (PEM) that signs `manifest.json` and Schema 3 `app-manifest.json`. Required when publishing to `simplexai-labs/linger`; on forks without it the release omits both manifests and installed apps are not offered it.           |
 | `WINDOWS_SIGNING_P12_BASE64`    | secret               | no                                        | Base64 of an Authenticode `.p12`. Without it the setup program is unsigned.                                                                                                                                                                       |
 | `WINDOWS_SIGNING_PASSWORD`      | secret               | with the `.p12`                           | Password of that `.p12`.                                                                                                                                                                                                                          |
 
@@ -220,8 +305,8 @@ gh release upload native-deps <archive> --repo simplexai-labs/linger
 ```
 
 Apple inspects the archives inside a notarized app, so the macOS archives
-(PostgreSQL and the voice tools) carry a Developer ID signature with the
-hardened runtime on every Mach-O file inside them. Their builds leave only the
+(PostgreSQL, the voice tools, and the search tools) carry a Developer ID
+signature with the hardened runtime on every Mach-O file inside them. Their builds leave only the
 linker's ad-hoc signature, so after pinning a new macOS archive (uploaded as
 above), sign it once with Actions → Sign macOS native archives → Run workflow
 on the branch that pins it
@@ -324,15 +409,18 @@ linked; verify the file bytes and Agent logs separately with
 
 ## Release Files
 
-| File                                        | Contents                                                       |
-| ------------------------------------------- | -------------------------------------------------------------- |
-| `Linger-<version>-macos-arm64.dmg`          | macOS 14.0 or later, Apple silicon                             |
-| `Linger-<version>-linux-x64.tar.gz`         | Linux x64 (requires glibc 2.35 or newer)                       |
-| `Linger-<version>-windows-x64-setup.exe`    | Windows x64 per-user installer                                 |
-| `Linger-<version>-windows-x64-portable.zip` | Windows x64 folder to run without installing                   |
-| `Linger-<version>-macos-arm64.app.tar.gz`   | macOS app the updater swaps in                                 |
-| `manifest.json`, `manifest.json.sig`        | only with the update key: the [auto-update](#auto-update) feed |
-| `SHA256SUMS.txt`                            | SHA-256 of every file above                                    |
+| File                                                               | Contents                                                                                                                                                                                           |
+| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Linger-<version>-macos-arm64.dmg`                                 | macOS 14.0 or later, Apple silicon                                                                                                                                                                 |
+| `Linger-<version>-linux-x64.tar.gz`                                | Linux x64 (requires glibc 2.35 or newer)                                                                                                                                                           |
+| `Linger-<version>-windows-x64-setup.exe`                           | Windows x64 per-user installer                                                                                                                                                                     |
+| `Linger-<version>-windows-x64-portable.zip`                        | Windows x64 folder to run without installing                                                                                                                                                       |
+| `Linger-<version>-macos-arm64.app.tar.gz`                          | macOS app the updater swaps in                                                                                                                                                                     |
+| `manifest.json`, `manifest.json.sig`                               | only with the update key: legacy Schema 2 [auto-update](#auto-update) feed                                                                                                                         |
+| `app-manifest.json`, `app-manifest.json.sig`                       | unified Schema 3 manifest (with embedded `shell.packages`, `2+1` bundle digests, and optional externally hosted `localmodels` / `localmodels-python` pins from `apps/desktop/distribution/*.json`) |
+| `web-*.tar.zst`, `backend-*.tar.zst`, `node-native-deps-*.tar.zst` | changed `2+1` incremental update bundles for compatible existing clients                                                                                                                           |
+| `manifest-summary.json`, `changelog.json`                          | release bundle summary and structured bilingual in-app changelog feed                                                                                                                              |
+| `SHA256SUMS.txt`                                                   | SHA-256 of every file above                                                                                                                                                                        |
 
 Each package bundles the source package, PostgreSQL, voice tools, TeamHub and
 the Native services as described in
@@ -340,15 +428,25 @@ the Native services as described in
 
 ## Auto-update
 
-Installed apps update from the GitHub Releases themselves
-(`apps/desktop/src/main/updater.ts`). Shortly after start and then every
-hour, the app downloads
+Installed apps update directly from GitHub's single `Latest` Release
+(`apps/desktop/src/main/bundle-updater.ts` and
+`apps/desktop/src/main/updater.ts`). Shortly after start and then periodically,
+clients on the `stable` channel download
+`https://github.com/simplexai-labs/linger/releases/latest/download/app-manifest.json`
+and its `.sig`, verify the Ed25519 signature against `UPDATE_PUBLIC_KEY` in
+`update-manifest.ts`, and decide cleanly from that single manifest:
+
+- If `shellVersion >= manifest.compat.minShellVersion`: the client skips the
+  full installer and downloads only the changed `2+1` `.tar.zst` bundle(s).
+- If `shellVersion < manifest.compat.minShellVersion`: the client downloads the
+  matching full shell package listed in `manifest.shell.packages` from the same
+  release in one step.
+
+Legacy clients (`0.2.4` and earlier) and Thin Client installs continue reading
 `https://github.com/simplexai-labs/linger/releases/latest/download/manifest.json`
-and its `.sig`, checks the Ed25519 signature against `UPDATE_PUBLIC_KEY` in
-`update-manifest.ts` and compares the manifest's version with its own
-(semver; a prerelease is below its release). Only a newer version is offered,
-and a release without a manifest (404) is ignored. Since a prerelease never
-becomes the latest release, only stable releases reach installed apps.
+and its `.sig` (schema 2). Only a newer version is offered, and a release
+without a manifest (404) is ignored. Since a prerelease never becomes the
+latest release, only stable releases reach installed apps.
 
 `manifest.json` (schema 2) names each platform's package of the same release
 with its size and SHA-256:
@@ -435,13 +533,15 @@ manifest must be signed by the same key.
 
 ### Signing key
 
-The `release` job signs `manifest.json` with `DESKTOP_UPDATE_KEY_PEM`
-(`desktop-release.sh manifest`) after all three packages are built, and
-refuses a key whose public half is not `UPDATE_PUBLIC_KEY`, since installed
-apps would reject its signature. Official `simplexai-labs/linger` publishes
-fail fast when the secret is missing; on forks without the secret, the job logs
-a warning and publishes the release without a manifest. Make a new pair only
-when the key is lost, and ship the new public key in a release first:
+The `release` job signs both `manifest.json` (`desktop-release.sh manifest`)
+and Schema 3 `app-manifest.json` (`build-app-bundles.mjs --mode assemble-manifest`)
+with `DESKTOP_UPDATE_KEY_PEM` after all three packages and `2+1` bundles are
+built, and refuses a key whose public half is not `UPDATE_PUBLIC_KEY`, since
+installed apps would reject its signature. Official `simplexai-labs/linger`
+publishes fail fast when the secret is missing; on forks without the secret,
+the job logs a warning and publishes the release without either manifest. Make
+a new pair only when the key is lost, and ship the new public key in a release
+first:
 
 ```sh
 openssl genpkey -algorithm ed25519 -out ed25519.pem
@@ -534,8 +634,9 @@ to the next one when a host fails or stalls, and the SHA-256 still decides.
 Native installs also need the publisher's pinned localmodels tool and native
 PostgreSQL package for the target. They are pinned in
 `distribution/<target>.json`, in the shape `packages/local-installation/src/native-dependencies.ts` reads
-(`platform`, `arch`, `localmodelsTool`, `nativeSources`, `voiceTools`, each
-source with an optional `mirrors` list of https URLs for the same file). The build copies the
+(`platform`, `arch`, `localmodelsTool`, `nativeSources`, `voiceTools`,
+`searchTools`, each source with an optional `mirrors` list of https URLs for
+the same file). The build copies the
 file of its target (`LINGER_DESKTOP_DAEMON_TARGETS`, else this machine) beside
 the bundled installer, which reads it at start; `LINGER_DESKTOP_DISTRIBUTION`
 names another file instead. A source with `file` (Windows) instead of `url`
@@ -718,10 +819,27 @@ start `livekit-server` once the core services are ready; subsequent starts
 reuse the extracted tools directly. ICE over TCP stays off because
 LiveKit binds it on every interface. Without the tools for the computer, or
 when they fail to prepare, Native logs it, keeps voice off, gives TeamHub
-`TEAMHUB_VOICE_MEDIA=off` and finishes the install. The macOS tools live in
-the archive, outside the app's signature, like PostgreSQL; their Mach-O files
-are signed with the Developer ID before the archive is pinned (see
-[Bundled archives](#bundled-archives)).
+`TEAMHUB_VOICE_MEDIA=off` and finishes the install. The macOS tools live in the archive, outside the app's signature, like
+PostgreSQL; their Mach-O files are signed with the Developer ID before the
+archive is pinned (see [Bundled archives](#bundled-archives)).
+
+Every target also bundles the optional RustXNG metasearch sidecar
+(`searchTools`, about 13–15 MB each: `bin/rustxng`, `settings.toml`, and
+upstream licenses under `licenses/`). Build an archive with
+`node scripts/prepare-native-search-tools.mjs --target <target> --output DIR`,
+upload it to the `native-deps` prerelease (signing the macOS Mach-O archive via
+`.github/workflows/sign-macos-native-archives.yml` /
+`apps/desktop/packaging/mac/sign_native_archives.py` before pinning), copy the
+archive into `LINGER_NATIVE_POSTGRES_DIR`, and pin the resulting
+`search-tools-<target>.json` metadata in `searchTools` inside
+`distribution/<target>.json`. During Native startup, `prepareNativeSearchTools`
+extracts the archive and verifies `rustxng --version`, then `startNativeRustXNG`
+runs `rustxng` on a free `127.0.0.1` loopback port persisted in `rustxng.env`
+with logs in `native/logs/rustxng.log`. Because RustXNG is an optional
+fast-path search tier, if the binary is missing, fails its version check, or
+fails to start, Native logs a warning, stops any partial child process, clears
+`RUSTXNG_URL` for TeamHub, and completes startup so search falls back to saved
+API keys or Local Computer browser search.
 
 A build with a source package for `win32-x64`, `linux-x64` or `darwin-arm64`
 also ships TeamHub prebuilt (`scripts/build-teamhub.mjs`): build.mjs
@@ -771,48 +889,47 @@ the services never load are left out too: officeparser imports its OCR
 engine, tesseract.js, only for OCR, which document extraction never asks for.
 Intel Macs have none of this and install from the network.
 
-## 2+1 Incremental App Bundle Releases (`app-v*`)
+## Prerelease 2+1 App Bundle Releases (`beta` / `canary`)
 
-Changes that stay inside the `2+1` service layer (`apps/web`, `apps/teamhub`,
-`apps/node-services`, `apps/voice-runtime`, `apps/computer/local-daemon` outside
-`linger-pi-launcher`, `apps/teamhub-cli`, `skills/builtin`, or shared
-service packages — excluding Shell-bundled `apps/linger-installer`,
-`@linger/local-installation`, Computer Tools, and the offline source skeleton)
-do not require rebuilding or notarizing a full desktop installer.
-Run `node .agents/skills/linger-release/scripts/check-release-plan.mjs` first
-to confirm no Desktop Shell files changed and get the next globally monotonic
-patch version (never reusing an existing `desktop-vX.Y.Z` or `app-vX.Y.Z`
-version — see
-[Versioning policy](#versioning-policy-patch-first-global-monotonicity)).
-Push an `app-v<version>` tag or dispatch
+All **stable** releases ship through
+[`.github/workflows/desktop-release.yml`](../.github/workflows/desktop-release.yml)
+(`desktop-v<version>`) into ONE unified `Latest` GitHub Release containing both
+full installers and changed `2+1` incremental bundles. Standalone `app-v*`
+releases are restricted to **prerelease** channels (`beta` and `canary`) via
+manual `workflow_dispatch` on
 [`.github/workflows/app-release.yml`](../.github/workflows/app-release.yml)
-instead:
+(there is no `app-v*` tag push trigger, and non-prerelease / `stable` inputs
+are rejected):
 
 ```sh
-# 1. Add the release entry to docs/changelog/releases.json and merge to main
-node scripts/ci/changelog.mjs validate --require-version 0.1.17
-
-# 2. Push the incremental tag (stable -> channel-stable; -beta/-rc -> channel-beta; other -> channel-canary)
-git tag app-v0.1.17
-git push origin app-v0.1.17
+gh workflow run app-release.yml --ref main \
+  -f version=0.2.6-beta.1 \
+  -f channel=beta \
+  -f min_shell_version=auto \
+  -f rollback_safe=true \
+  -f rollout_percent=100 \
+  -f publish=true
 ```
 
-- **Changed-only builds and uploads**: `plan` verifies the active
-  `channel-<channel>` signed manifest and compares per-module `inputHash`
-  values (`apps/desktop/scripts/compute-bundle-inputs.mjs`), skipping builds
-  for unchanged modules and deduplicating rebuilt `.tar.zst` archives by
-  content SHA-256 (`apps/desktop/scripts/build-app-bundles.mjs`).
-- **Two-tag GitHub Releases layout**: `app-release.yml` publishes the changed
-  `.tar.zst` files to an immutable `app-v<version>` prerelease first, then
-  updates the floating `channel-<channel>` prerelease (`channel-stable`,
-  `channel-beta`, or `channel-canary`) with the signed Schema 3
-  `app-manifest.json`, `app-manifest.json.sig`, and `changelog.json`. Keeping
-  both tags marked `--prerelease` ensures `releases/latest` always remains the
-  newest stable `desktop-v<version>` installer.
+- **Changed-only builds and uploads (shared pipeline)**: Both
+  `desktop-release.yml` and `app-release.yml` call
+  [`.github/actions/app-bundle-build`](../.github/actions/app-bundle-build/action.yml)
+  and [`scripts/ci/unified-release-plan.mjs`](../scripts/ci/unified-release-plan.mjs)
+  to compare per-module `inputHash` values
+  (`apps/desktop/scripts/compute-bundle-inputs.mjs`), skipping builds for
+  unchanged modules and deduplicating rebuilt `.tar.zst` archives by content
+  SHA-256 (`apps/desktop/scripts/build-app-bundles.mjs`).
+- **Prerelease channel pointer layout**: `app-release.yml` publishes changed
+  `.tar.zst` archives to an immutable prerelease `app-v<version>` first, then
+  updates the floating prerelease pointer (`channel-beta` or `channel-canary`)
+  with the signed Schema 3 `app-manifest.json`, `app-manifest.json.sig`, and
+  `changelog.json`. Keeping both tags marked `--prerelease` ensures
+  `releases/latest` always remains the newest unified stable
+  `desktop-v<version>` release.
 - **Structured bilingual changelog**:
   [`docs/changelog/releases.json`](changelog/releases.json) is the single
   source of truth for both client release-note feeds (`changelog.json`, built
-  into `app-release.yml`, `desktop-release.yml`, and desktop offline snapshots)
+  into `desktop-release.yml`, `app-release.yml`, and desktop offline snapshots)
   and GitHub Release Markdown notes (`scripts/ci/changelog.mjs render-notes`).
   Running `scripts/ci/desktop-release.sh publish desktop-v<version>` without
   `--notes-file` renders the release notes directly from that catalog.

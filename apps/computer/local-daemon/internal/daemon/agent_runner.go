@@ -149,6 +149,7 @@ func (d *Daemon) stopAgentOperations(ctx context.Context, agentID, reason string
 	d.admissionMu.Lock()
 	d.cancelPreparedOperations(agentID)
 	d.cancelProviderPrepares(providerPrepareForAgent(agentID), "agent_runner_stop")
+	d.cancelRoomPrefixWarmupForAgent(agentID)
 	compactions := d.cancelSessionCompacts(sessionCompactForAgent(agentID), "agent_runner_stop")
 	d.activeMu.Lock()
 	d.locallyStopped[agentID] = true
@@ -157,7 +158,7 @@ func (d *Daemon) stopAgentOperations(ctx context.Context, agentID, reason string
 			continue
 		}
 		active.reason = reason
-		active.cancel()
+		active.cancel(nil)
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()

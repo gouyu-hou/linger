@@ -92,7 +92,10 @@ export interface ModelLease {
   suspend(): void;
   /** Waits to reclaim the slot. Concurrent calls share the first call's signal.
    * Suspending again or releasing ends the wait. An aborted signal rejects it. */
-  resume(signal?: AbortSignal): Promise<void>;
+  resume(
+    signal?: AbortSignal,
+    onQueueWait?: (queueAhead: number) => void,
+  ): Promise<void>;
   /** Frees the place once all borrowers finish. Later calls do nothing. */
   release(result: ModelLeaseResult): void;
 }
@@ -144,7 +147,7 @@ export const modelCallPolicies: Readonly<
     priority: 0,
     interactive: true,
     attempts: 1,
-    timeoutMs: 30_000,
+    timeoutMs: 45_000,
   },
   voice_ask: {
     priority: RECORDING_PRIORITY,

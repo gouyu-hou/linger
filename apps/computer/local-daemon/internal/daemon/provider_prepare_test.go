@@ -24,6 +24,7 @@ type providerPrepareBackend struct {
 	started  chan struct{}
 	once     sync.Once
 	release  chan struct{}
+	exitGate chan struct{}
 	failWith error
 }
 
@@ -38,6 +39,9 @@ func (b *providerPrepareBackend) Start(ctx context.Context, _ string, options na
 		select {
 		case <-b.release:
 		case <-ctx.Done():
+			if b.exitGate != nil {
+				<-b.exitGate
+			}
 			return nil, ctx.Err()
 		}
 	}
@@ -491,4 +495,279 @@ func TestProviderPrepareAppliesLocalModelPiProfile(t *testing.T) {
 	if seenProfile.Env["PI_CODING_AGENT_DIR"] != managedDir {
 		t.Fatalf("prepare PI_CODING_AGENT_DIR = %q, want %q", seenProfile.Env["PI_CODING_AGENT_DIR"], managedDir)
 	}
+	if _, ok := seenProfile.Env[native.PiPrefillProgressEnvKey]; ok {
+		t.Fatalf("prepare unexpectedly set %s without PolyStrata/activityProgress", native.PiPrefillProgressEnvKey)
+	}
+}
+
+func TestProviderPrepareInjectsPolyStrataPrefillProgressEnvMatchingRunStart(t *testing.T) {
+	managedDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantModel = "localmodels-lib-qwen3-4b-q4-k-m/Qwen3-4B-Q4_K_M"
+
+	cases := []struct {
+		name             string
+		engine           string
+		activityProgress bool
+		wantPrefillEnv   string
+	}{
+		{
+			name:             "polystrata with activity_progress injects env",
+			engine:           "polystrata",
+			activityProgress: true,
+			wantPrefillEnv:   "1",
+		},
+		{
+			name:             "polystrata without activity_progress omits env",
+			engine:           "polystrata",
+			activityProgress: false,
+			wantPrefillEnv:   "",
+		},
+		{
+			name:             "llama.cpp with activity_progress omits env",
+			engine:           "llama.cpp",
+			activityProgress: true,
+			wantPrefillEnv:   "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &providerPrepareBackend{}
+			stream := &fakeStream{}
+			var seenProfile native.Profile
+			d, err := newTestDaemon(t, Options{
+				ComputerID: "computer-1", ControlPlane: fakeControlPlane{stream: stream}, IdentityStore: fakeStore{},
+				OperationResolver: piPrepareResolver{model: localRunModel},
+				Executor: provider.Executor{
+					RuntimeHomeRoot: t.TempDir(),
+					TempBase:        t.TempDir(),
+					NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+						seenProfile = profile
+						return backend, nil
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.activityProgress.Store(tc.activityProgress)
+			d.localModels = &fakeLocalModels{
+				managedPiDir: managedDir,
+				engines:      map[string]string{wantModel: tc.engine},
+			}
+
+			command := providerPrepareCommand("prepare-local-pi-" + tc.engine)
+			command.RuntimeType = "pi"
+			command.Payload = mustJSON(map[string]any{
+				"prepare_id": "prepare-local-pi-" + tc.engine,
+				"runtime":    map[string]any{"type": "pi", "model": localRunModel},
+			})
+			if err := d.handleProviderPrepare(context.Background(), stream, command); err != nil {
+				t.Fatal(err)
+			}
+			payload := waitForProviderPrepared(t, stream, "prepare-local-pi-"+tc.engine)
+			if payload["outcome"] != "ready" && payload["outcome"] != "already_ready" {
+				t.Fatalf("payload=%v, want ready or already_ready", payload)
+			}
+			got := seenProfile.Env[native.PiPrefillProgressEnvKey]
+			if got != tc.wantPrefillEnv {
+				t.Fatalf("prepare %s = %q, want %q", native.PiPrefillProgressEnvKey, got, tc.wantPrefillEnv)
+			}
+		})
+	}
+}
+
+type multiRuntimePrepareResolver struct {
+	specs map[string]provider.OperationSpec
+}
+
+func (r multiRuntimePrepareResolver) Resolve(_ context.Context, command protocol.Command, _ json.RawMessage) (provider.OperationSpec, error) {
+	spec, ok := r.specs[command.RuntimeType]
+	if !ok {
+		return provider.OperationSpec{}, errors.New("unexpected runtime " + command.RuntimeType)
+	}
+	return spec, nil
+}
+
+func TestProviderPrepareCrossRuntimeSwitchCancelsInFlightAndJoinCancelsStale(t *testing.T) {
+	t.Run("cross_runtime_prepare_cancels_inflight_and_runs_replacement", func(t *testing.T) {
+		codexBackend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}
+		agyBackend := &providerPrepareBackend{}
+		stream := &fakeStream{}
+		d, err := newTestDaemon(t, Options{
+			ComputerID: "computer-1", ControlPlane: fakeControlPlane{stream: stream}, IdentityStore: fakeStore{},
+			OperationResolver: multiRuntimePrepareResolver{specs: map[string]provider.OperationSpec{
+				"codex": {
+					OperationKind: "run.start", Provider: "codex", ExecutablePath: "/bin/codex",
+					WorkingDirectory: "/tmp", CodexVersion: "0.155.1", ResumeSessionID: "thread-1",
+				},
+				"antigravity": {
+					OperationKind: "run.start", Provider: "antigravity", ExecutablePath: "/bin/agy",
+					WorkingDirectory: "/tmp",
+				},
+			}},
+			Executor: provider.Executor{NewBackend: func(runtimeType string, _ native.Profile) (native.Runtime, error) {
+				if runtimeType == "antigravity" {
+					return agyBackend, nil
+				}
+				return codexBackend, nil
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := d.handleProviderPrepare(context.Background(), stream, providerPrepareCommand("prepare-codex")); err != nil {
+			t.Fatal(err)
+		}
+		<-codexBackend.started
+
+		agyCmd := providerPrepareCommand("prepare-agy")
+		agyCmd.RuntimeType = "antigravity"
+		agyCmd.Payload = mustJSON(map[string]any{
+			"prepare_id": "prepare-agy",
+			"runtime":    map[string]any{"type": "antigravity"},
+			"session":    map[string]any{"threadId": ""},
+		})
+		if err := d.handleProviderPrepare(context.Background(), stream, agyCmd); err != nil {
+			t.Fatal(err)
+		}
+
+		if payload := waitForProviderPrepared(t, stream, "prepare-codex"); payload["outcome"] != "canceled" {
+			t.Fatalf("codex prepare payload=%v, want canceled", payload)
+		}
+		if payload := waitForProviderPrepared(t, stream, "prepare-agy"); payload["outcome"] != "ready" && payload["outcome"] != "already_ready" {
+			t.Fatalf("antigravity prepare payload=%v, want ready or already_ready", payload)
+		}
+		d.WaitForOperations()
+		if got := len(agyBackend.executions()); got != 1 {
+			t.Fatalf("antigravity executions=%d, want 1", got)
+		}
+	})
+
+	t.Run("cross_runtime_join_cancels_stale_inflight_prepare", func(t *testing.T) {
+		backend := &providerPrepareBackend{started: make(chan struct{}), release: make(chan struct{})}
+		d, stream := providerPrepareFixture(t, backend)
+		if err := d.handleProviderPrepare(context.Background(), stream, providerPrepareCommand("prepare-stale-codex")); err != nil {
+			t.Fatal(err)
+		}
+		<-backend.started
+
+		joined := make(chan struct{})
+		go func() {
+			d.joinProviderPrepare(context.Background(), protocol.Command{
+				ExecutionContextKey: "context-1",
+				RuntimeType:         "antigravity",
+				OperationID:         "operation-agy-1",
+			})
+			close(joined)
+		}()
+		select {
+		case <-joined:
+		case <-time.After(5 * time.Second):
+			t.Fatal("joinProviderPrepare blocked on stale cross-runtime prepare instead of canceling it")
+		}
+		if payload := waitForProviderPrepared(t, stream, "prepare-stale-codex"); payload["outcome"] != "canceled" {
+			t.Fatalf("stale prepare payload=%v, want canceled", payload)
+		}
+		d.WaitForOperations()
+	})
+
+	t.Run("canceled_replacement_waits_for_predecessor_done_before_releasing_slot", func(t *testing.T) {
+		codexBackend := &providerPrepareBackend{
+			started:  make(chan struct{}),
+			release:  make(chan struct{}),
+			exitGate: make(chan struct{}),
+		}
+		agyBackend := &providerPrepareBackend{}
+		stream := &fakeStream{}
+		d, err := newTestDaemon(t, Options{
+			ComputerID: "computer-1", ControlPlane: fakeControlPlane{stream: stream}, IdentityStore: fakeStore{},
+			OperationResolver: multiRuntimePrepareResolver{specs: map[string]provider.OperationSpec{
+				"codex": {
+					OperationKind: "run.start", Provider: "codex", ExecutablePath: "/bin/codex",
+					WorkingDirectory: "/tmp", CodexVersion: "0.155.1", ResumeSessionID: "thread-1",
+				},
+				"antigravity": {
+					OperationKind: "run.start", Provider: "antigravity", ExecutablePath: "/bin/agy",
+					WorkingDirectory: "/tmp",
+				},
+			}},
+			Executor: provider.Executor{NewBackend: func(runtimeType string, _ native.Profile) (native.Runtime, error) {
+				if runtimeType == "antigravity" {
+					return agyBackend, nil
+				}
+				return codexBackend, nil
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := d.handleProviderPrepare(context.Background(), stream, providerPrepareCommand("prepare-a")); err != nil {
+			t.Fatal(err)
+		}
+		<-codexBackend.started
+
+		// Prepare B supersedes A while A is still unwinding inside Start.
+		agyCmd := providerPrepareCommand("prepare-b")
+		agyCmd.RuntimeType = "antigravity"
+		agyCmd.Payload = mustJSON(map[string]any{
+			"prepare_id": "prepare-b",
+			"runtime":    map[string]any{"type": "antigravity"},
+			"session":    map[string]any{"threadId": ""},
+		})
+		if err := d.handleProviderPrepare(context.Background(), stream, agyCmd); err != nil {
+			t.Fatal(err)
+		}
+
+		// A cross-runtime start cancels B and joins B.done; B must keep
+		// providerPrepares["context-1"] held until A finishes unwinding.
+		joined := make(chan struct{})
+		go func() {
+			d.joinProviderPrepare(context.Background(), protocol.Command{
+				ExecutionContextKey: "context-1",
+				RuntimeType:         "codex",
+				OperationID:         "operation-codex-after-b",
+			})
+			close(joined)
+		}()
+
+		select {
+		case <-joined:
+			t.Fatal("joinProviderPrepare returned while predecessor prepare A was still unwinding")
+		case <-time.After(60 * time.Millisecond):
+		}
+		if !d.providerPrepareInFlight("context-1") {
+			t.Fatal("providerPrepareInFlight returned false while predecessor prepare A was still unwinding")
+		}
+		if got := len(agyBackend.executions()); got != 0 {
+			t.Fatalf("antigravity executions=%d while waiting on predecessor, want 0", got)
+		}
+
+		// Releasing A lets A unwind, then B exits canceled without invoking
+		// Antigravity Start, and finally joinProviderPrepare resumes.
+		close(codexBackend.exitGate)
+		select {
+		case <-joined:
+		case <-time.After(5 * time.Second):
+			t.Fatal("joinProviderPrepare did not resume after predecessor prepare A finished")
+		}
+		if payload := waitForProviderPrepared(t, stream, "prepare-a"); payload["outcome"] != "canceled" {
+			t.Fatalf("prepare A payload=%v, want canceled", payload)
+		}
+		if payload := waitForProviderPrepared(t, stream, "prepare-b"); payload["outcome"] != "canceled" {
+			t.Fatalf("prepare B payload=%v, want canceled", payload)
+		}
+		d.WaitForOperations()
+		if got := len(agyBackend.executions()); got != 0 {
+			t.Fatalf("canceled replacement prepare B executed antigravity Start %d times, want 0", got)
+		}
+		if d.providerPrepareInFlight("context-1") {
+			t.Fatal("providerPrepareInFlight stayed true after all prepares settled")
+		}
+	})
 }

@@ -2,6 +2,7 @@
 // The setup window walks a new install through server, sign-in, connecting
 // this computer and the system permissions it needs.
 
+import type { DesktopSettings } from "./api.js";
 import {
   NVIDIA_DRIVER_DOWNLOAD_URL,
   NVIDIA_DRIVER_GUIDE_URL,
@@ -13,10 +14,12 @@ import type {
   SetupModelEngine,
   SetupModelEngineDisplayName,
   SetupModelFit,
+  SetupModelMemoryKind,
   SetupModelOffloadMode,
   SetupModelQuantFidelity,
   SetupModelQuantMethod,
   SetupModelRecommendationReason,
+  SetupModelUnavailableCode,
 } from "@linger/local-installation/setup-models";
 import type {
   SetupChoice,
@@ -297,10 +300,12 @@ export type {
   SetupModelEngine,
   SetupModelEngineDisplayName,
   SetupModelFit,
+  SetupModelMemoryKind,
   SetupModelOffloadMode,
   SetupModelQuantFidelity,
   SetupModelQuantMethod,
   SetupModelRecommendationReason,
+  SetupModelUnavailableCode,
 };
 
 // One model the picker offers, from the localmodels kit's own data: the
@@ -345,6 +350,8 @@ export interface SetupModelOption {
   // never fit this computer rather than not fitting the memory free now.
   readonly needsMemoryBytes?: number;
   readonly tooLarge?: true;
+  readonly unavailableCode?: SetupModelUnavailableCode;
+  readonly memoryKind?: SetupModelMemoryKind;
   readonly recommended?: true;
   readonly role?: "smartest" | "fastest";
 }
@@ -488,6 +495,7 @@ export interface SetupState {
   readonly enrolled: boolean;
   readonly displayName: string;
   readonly preventSleep: boolean;
+  readonly closedLid?: DesktopSettings["closedLid"];
   readonly openAtLogin: boolean;
   readonly folders: readonly SetupFolder[];
   readonly localServer: SetupLocalServer;

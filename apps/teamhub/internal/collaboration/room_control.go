@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagereaction"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -57,10 +59,42 @@ func eventEnvelope(row store.ListRoomEventsForAccountRow) roomEventEnvelope {
 	return roomEventEnvelope{EventID: row.EventID, TenantID: row.TenantID, RoomID: row.RoomID, RoomSeq: row.RoomSeq, OccurredAt: row.OccurredAt.Time, EventType: row.EventType, Actor: &actor, Payload: json.RawMessage(row.Payload)}
 }
 
+// RoomPresenceIntent distinguishes ordinary Room presence from active composer
+// drafting that may trigger Layer-2 cold-Room prefix warm-up.
+type RoomPresenceIntent string
+
+const (
+	// RoomPresenceIntentBrowse pre-activates the Room's Contexts without prefix warm-up.
+	RoomPresenceIntentBrowse RoomPresenceIntent = "browse"
+	// RoomPresenceIntentCompose requests cold-Room prefix warm-up for single-Agent Rooms.
+	RoomPresenceIntentCompose RoomPresenceIntent = "compose"
+)
+
 // PrepareRoomPresenceContexts sends context.prepare for the preparable Meta
 // Contexts of the Room's recipients, limited to agentActorIDs when non-nil.
 // It returns how many prepares were sent.
 func (s *Service) PrepareRoomPresenceContexts(ctx context.Context, roomID string, agentActorIDs []string) (int, error) {
+	return s.PrepareRoomPresenceContextsWithIntent(ctx, roomID, agentActorIDs, RoomPresenceIntentBrowse)
+}
+
+type roomPresenceExec interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func (s *Service) presenceNotifyDB() roomPresenceExec {
+	if s.notifyDB != nil {
+		return s.notifyDB
+	}
+	return s.pool
+}
+
+// PrepareRoomPresenceContextsWithIntent sends context.prepare (or
+// context.prepare.compose when intent is compose and the Room has exactly one
+// matched recipient and one preparable Context) for the Room's recipients,
+// limited to agentActorIDs when non-nil. Multi-Agent Rooms always downgrade
+// compose intent to browse-only prepare, even when only one Agent is currently
+// active or preparable.
+func (s *Service) PrepareRoomPresenceContextsWithIntent(ctx context.Context, roomID string, agentActorIDs []string, intent RoomPresenceIntent) (int, error) {
 	// Reuse the Inbox receive predicate so Thread, Task Room and membership
 	// epoch rules match the Contexts that the next message could reach.
 	recipients, err := s.queries.ListRoomPresenceRecipients(ctx, roomID)
@@ -76,19 +110,38 @@ func (s *Service) PrepareRoomPresenceContexts(ctx context.Context, roomID string
 	if len(keys) == 0 {
 		return 0, nil
 	}
+	matchedCount := len(keys)
 	keys, err = s.queries.ListPresencePreparableContextKeys(ctx, keys)
 	if err != nil {
 		return 0, err
 	}
+	if intent == RoomPresenceIntentCompose && matchedCount != 1 {
+		intent = RoomPresenceIntentBrowse
+	}
+	return notifyRoomPresenceContexts(ctx, s.presenceNotifyDB(), roomID, keys, intent, s.logger), nil
+}
+
+func notifyRoomPresenceContexts(ctx context.Context, db roomPresenceExec, roomID string, keys []string, intent RoomPresenceIntent, logger *slog.Logger) int {
+	// Only a single-Agent Room may escalate to compose prefix warm-up; multi-Agent
+	// Rooms downgrade to ordinary browse prepare to avoid warming multiple Agents.
+	useCompose := intent == RoomPresenceIntentCompose && len(keys) == 1
 	sent := 0
 	for _, key := range keys {
-		if err := realtime.NotifyContextPrepare(ctx, s.pool, key); err != nil {
-			s.logger.Warn("Room presence hint was not sent", "room_id", roomID, "error", err)
+		var err error
+		if useCompose {
+			err = realtime.NotifyContextPrepareCompose(ctx, db, key)
+		} else {
+			err = realtime.NotifyContextPrepare(ctx, db, key)
+		}
+		if err != nil {
+			if logger != nil {
+				logger.Warn("Room presence hint was not sent", "room_id", roomID, "error", err)
+			}
 			continue
 		}
 		sent++
 	}
-	return sent, nil
+	return sent
 }
 
 func messageSearchRoomModel(item store.SearchTenantMessagesForAccountRow) httpapi.MessageSearchRoom {
@@ -118,8 +171,9 @@ func (s *Service) AuthorizedRoom(ctx context.Context, accountID, roomID string) 
 	return s.queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: roomID, AccountID: textValue(accountID)})
 }
 
-// TenantRoomActivity lists the Account's Rooms with a running or failed
-// Agent Run; a Room that is running is not also reported failed.
+// TenantRoomActivity lists the Account's Rooms with a running Agent Run or
+// background Task, or with a failed latest Run; a running Room is not also
+// reported failed.
 func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
 	workingIDs, err := s.queries.ListRunningRoomIDsForTenantAccount(ctx, store.ListRunningRoomIDsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
 	if err != nil {
@@ -152,26 +206,72 @@ func (s *Service) RoomRunForControl(ctx context.Context, accountID, roomID, runI
 	return row, nil
 }
 
-// RoomBackgroundTasks lists the Tasks still running for this Room, for the
-// indicator above the composer: what its Meta delegated and what Live started.
+// RoomBackgroundTasks lists the visible Tasks still running for this Room, for
+// the indicator above the composer: what its Meta delegated and what Live started.
 func (s *Service) RoomBackgroundTasks(ctx context.Context, accountID, roomID string) ([]httpapi.RoomBackgroundTask, error) {
 	room, err := s.AuthorizedRoom(ctx, accountID, roomID)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.queries.ListRoomRunningTasks(ctx, store.ListRoomRunningTasksParams{RoomID: roomID, TenantID: room.TenantID})
-	if err != nil {
-		return nil, internal("load Room background Tasks", err)
-	}
-	items := make([]httpapi.RoomBackgroundTask, 0, len(rows))
-	for _, row := range rows {
-		// A Task started during a proactive wake or a Routine that serves a
-		// Tracking Item stays out of the indicator; it keeps its origin link
-		// for task check, send and stop.
-		if row.Quiet {
-			continue
+	var (
+		visible     []store.ListRoomVisibleBackgroundTasksRow
+		eventsByRun map[string][]store.ListBackgroundTaskRunLiveEventsRow
+	)
+	// Read the active Tasks and their presentation events in one repeatable-read
+	// snapshot so Run lifecycles and event ordinals stay mutually consistent.
+	if err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	}, func(tx pgx.Tx) error {
+		queries := store.New(tx)
+		rows, err := queries.ListRoomVisibleBackgroundTasks(ctx, store.ListRoomVisibleBackgroundTasksParams{
+			RoomID: roomID, TenantID: room.TenantID,
+		})
+		if err != nil {
+			return internal("load Room background Tasks", err)
 		}
-		items = append(items, httpapi.RoomBackgroundTask{Id: row.ID, Title: row.Title, Requirement: row.Description, CreatedAt: row.CreatedAt.Time})
+		visible = rows
+		runIDs := make([]string, 0, len(rows))
+		for _, row := range rows {
+			if row.TaskExecutionStatus != "waiting_for_approval" && row.ActiveRunID != "" {
+				runIDs = append(runIDs, row.ActiveRunID)
+			}
+		}
+		eventsByRun = make(map[string][]store.ListBackgroundTaskRunLiveEventsRow, len(runIDs))
+		if len(runIDs) > 0 {
+			eventRows, err := queries.ListBackgroundTaskRunLiveEvents(ctx, runIDs)
+			if err != nil {
+				return internal("load Room background Task status", err)
+			}
+			for _, event := range eventRows {
+				eventsByRun[event.LocalRunID] = append(eventsByRun[event.LocalRunID], event)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	items := make([]httpapi.RoomBackgroundTask, 0, len(visible))
+	for _, row := range visible {
+		live := deriveBackgroundTaskLiveStatus(row.TaskExecutionStatus, row.ActiveRunStatus, eventsByRun[row.ActiveRunID])
+		status := live.Status
+		var activeRunID *string
+		if row.ActiveRunID != "" {
+			id := row.ActiveRunID
+			activeRunID = &id
+		}
+		items = append(items, httpapi.RoomBackgroundTask{
+			Id:            row.ID,
+			Title:         row.Title,
+			Requirement:   row.Description,
+			CreatedAt:     row.CreatedAt.Time,
+			Status:        &status,
+			ActiveRunId:   activeRunID,
+			EventOrdinal:  live.EventOrdinal,
+			QueueAhead:    live.QueueAhead,
+			ActivityPhase: live.ActivityPhase,
+			ActivityKind:  live.ActivityKind,
+		})
 	}
 	return items, nil
 }
@@ -331,7 +431,7 @@ func (s *Service) SearchMessages(ctx context.Context, accountID, tenantID, query
 			DisplayName: item.AuthorDisplayName, AccountID: item.AuthorAccountID,
 			Handle: item.AuthorHandle, CreatedAt: item.AuthorCreatedAt,
 		}
-		model, err := messageModel(item.ID, item.TenantID, item.RoomID, item.Body, item.Segments, item.MessageKind, item.CardContextMessageID, item.ReplyToMessageID, item.CardTitle, item.CardKind, item.CreatedAt, author)
+		model, err := messageModel(item.ID, item.TenantID, item.RoomID, item.Body, item.Segments, item.MessageKind, item.CardContextMessageID, item.ReplyToMessageID, item.CardTitle, item.CardKind, item.Continues, item.CreatedAt, author)
 		if err != nil {
 			return httpapi.MessageSearchPage{}, internal("decode message content", err)
 		}

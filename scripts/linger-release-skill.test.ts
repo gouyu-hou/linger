@@ -271,8 +271,11 @@ describe("linger-release skill: evaluateReleasePlan", () => {
 
     const plan = evaluateReleasePlan(baseOpts);
     expect(plan.mode).toBe("app");
+    expect(plan.delivery).toBe("unified-desktop-release");
+    expect(plan.shellUpgradeRequired).toBe(false);
+    expect(plan.recommendedMinShellVersion).toBe("0.2.2");
     expect(plan.recommendedVersion).toBe("0.2.3");
-    expect(plan.recommendedTag).toBe("app-v0.2.3");
+    expect(plan.recommendedTag).toBe("desktop-v0.2.3");
     expect(plan.hasChangelogEntry).toBe(true);
     expect(
       plan.warnings.some((w: string) =>
@@ -290,7 +293,7 @@ describe("linger-release skill: evaluateReleasePlan", () => {
     ).toBe("0.2.3-rc.1");
   });
 
-  it("recommends app-v* and warns when channel minShellVersion trails latestDesktop", () => {
+  it("recommends unified desktop-v* on stable and warns when minShellVersion trails latestDesktop", () => {
     const plan = evaluateReleasePlan({
       ref: "HEAD",
       channel: "stable",
@@ -315,16 +318,124 @@ describe("linger-release skill: evaluateReleasePlan", () => {
     });
 
     expect(plan.mode).toBe("app");
+    expect(plan.delivery).toBe("unified-desktop-release");
+    expect(plan.shellUpgradeRequired).toBe(false);
     expect(plan.recommendedVersion).toBe("0.2.3");
-    expect(plan.recommendedTag).toBe("app-v0.2.3");
+    expect(plan.recommendedTag).toBe("desktop-v0.2.3");
+    expect(plan.recommendedMinShellVersion).toBe("0.2.0");
     expect(
-      plan.warnings.some((w: string) => w.includes("min_shell_version=0.2.2")),
+      plan.warnings.some(
+        (w: string) =>
+          w.includes("desktop-release.yml") &&
+          w.includes("min_shell_version=0.2.2"),
+      ),
     ).toBe(true);
     expect(
       plan.warnings.some((w: string) =>
         w.includes("docs/changelog/releases.json"),
       ),
     ).toBe(true);
+    expect(formatReleasePlan(plan)).toContain(
+      "UNIFIED RELEASE - 2+1 INCREMENTAL FOR EXISTING CLIENTS (desktop-v*)",
+    );
+    expect(formatReleasePlan(plan)).toContain("--sync-channel-stable");
+
+    const betaPlan = evaluateReleasePlan({
+      ref: "HEAD",
+      channel: "beta",
+      gitExec: makeStubGit({
+        tags: ["desktop-v0.2.2"],
+        diffFiles: ["apps/web/src/features/rooms/room-shell.tsx"],
+      }),
+      changelogVersions: ["0.2.2"],
+      ghState: {
+        checked: true,
+        latestDesktopTag: "desktop-v0.2.2",
+        channelStatus: "ready",
+        channelError: null,
+        channelManifest: {
+          appVersion: "0.2.2",
+          compat: { minShellVersion: "0.2.2" },
+        },
+        remoteTags: [],
+        draftTags: [],
+      },
+      bundlePlan: { toBuild: ["web"], reused: ["backend", "node-native-deps"] },
+    });
+    expect(betaPlan.delivery).toBe("prerelease-app-bundle");
+    expect(betaPlan.recommendedVersion).toBe("0.2.3-beta.1");
+    expect(betaPlan.recommendedTag).toBe("app-v0.2.3-beta.1");
+    expect(formatReleasePlan(betaPlan)).toContain(
+      "gh workflow run app-release.yml",
+    );
+    expect(formatReleasePlan(betaPlan)).toContain("-f version=0.2.3-beta.1");
+
+    // Passing an explicit prerelease --version must never double the suffix.
+    const explicitBeta = evaluateReleasePlan({
+      ref: "HEAD",
+      channel: "beta",
+      version: "0.2.3-beta.2",
+      gitExec: makeStubGit({
+        tags: ["desktop-v0.2.2"],
+        diffFiles: ["apps/web/src/features/rooms/room-shell.tsx"],
+      }),
+      changelogVersions: ["0.2.2"],
+      ghState: {
+        checked: true,
+        latestDesktopTag: "desktop-v0.2.2",
+        channelStatus: "ready",
+        channelError: null,
+        channelManifest: {
+          appVersion: "0.2.2",
+          compat: { minShellVersion: "0.2.2" },
+        },
+        remoteTags: [],
+        draftTags: [],
+      },
+      bundlePlan: { toBuild: ["web"], reused: ["backend", "node-native-deps"] },
+    });
+    expect(explicitBeta.recommendedVersion).toBe("0.2.3-beta.2");
+    expect(explicitBeta.recommendedTag).toBe("app-v0.2.3-beta.2");
+    expect(formatReleasePlan(explicitBeta)).not.toContain("-beta.2-beta.1");
+  });
+
+  it("matches CI auto minShellVersion when shell changed between prevMinShell and sinceTag, and marks initial unified cutover as shell upgrade required", () => {
+    const plan = evaluateReleasePlan({
+      ref: "HEAD",
+      channel: "stable",
+      gitExec: (args: string[]) => {
+        if (args[0] === "tag") return "desktop-v0.2.0\ndesktop-v0.2.2";
+        if (args[0] === "rev-parse") return "deadbeef";
+        if (args[0] === "diff") {
+          const range = args[args.length - 1];
+          if (range === "desktop-v0.2.0..HEAD") {
+            return "apps/desktop/src/main/updater.ts\napps/web/src/features/rooms/room-shell.tsx";
+          }
+          return "apps/web/src/features/rooms/room-shell.tsx";
+        }
+        return "";
+      },
+      changelogVersions: ["0.2.0", "0.2.2"],
+      ghState: {
+        checked: true,
+        latestDesktopTag: "desktop-v0.2.2",
+        channelStatus: "ready",
+        channelError: null,
+        channelManifest: {
+          appVersion: "0.2.2",
+          compat: { minShellVersion: "0.2.0" },
+        },
+        remoteTags: [],
+        draftTags: [],
+      },
+      bundlePlan: { toBuild: ["web"], reused: ["backend", "node-native-deps"] },
+    });
+
+    expect(plan.mode).toBe("app");
+    expect(plan.delivery).toBe("unified-desktop-release");
+    expect(plan.recommendedMinShellVersion).toBe("0.2.3");
+    expect(plan.shellUpgradeRequired).toBe(true);
+    expect(formatReleasePlan(plan)).toContain("(shell upgrade required)");
   });
 
   it("warns on destructive SQL migrations and distinguishes missing (404) vs errored channel probes", () => {
@@ -356,6 +467,11 @@ describe("linger-release skill: evaluateReleasePlan", () => {
     });
 
     expect(missingPlan.mode).toBe("app");
+    expect(missingPlan.recommendedMinShellVersion).toBe("0.2.3");
+    expect(missingPlan.shellUpgradeRequired).toBe(true);
+    expect(formatReleasePlan(missingPlan)).toContain(
+      "Min Shell Version:   0.2.3 (shell upgrade required)",
+    );
     expect(missingPlan.riskyMigrations).toEqual([
       "apps/teamhub/migrations/00950_drop_old.sql",
     ]);
@@ -366,11 +482,11 @@ describe("linger-release skill: evaluateReleasePlan", () => {
     ).toBe(true);
     expect(
       missingPlan.warnings.some((w: string) =>
-        w.includes("does not exist yet"),
+        w.includes("does not carry app-manifest.json yet"),
       ),
     ).toBe(true);
     expect(formatReleasePlan(missingPlan)).toContain(
-      "not initialized yet (HTTP 404)",
+      "not initialized yet (no app-manifest.json)",
     );
 
     const erroredPlan = evaluateReleasePlan({
@@ -399,7 +515,7 @@ describe("linger-release skill: evaluateReleasePlan", () => {
     expect(erroredPlan.channelStatus).toBe("error");
     expect(
       erroredPlan.warnings.some((w: string) =>
-        w.includes("does not exist yet"),
+        w.includes("does not carry app-manifest.json yet"),
       ),
     ).toBe(false);
     expect(
@@ -440,10 +556,13 @@ describe("linger-release skill: evaluateReleasePlan", () => {
 
     const plan = evaluateReleasePlan(baseOpts);
     expect(plan.mode).toBe("desktop");
+    expect(plan.delivery).toBe("unified-desktop-release");
+    expect(plan.shellUpgradeRequired).toBe(true);
+    expect(plan.recommendedMinShellVersion).toBe("0.2.4");
     expect(plan.recommendedVersion).toBe("0.2.4");
     expect(plan.recommendedTag).toBe("desktop-v0.2.4");
     expect(formatReleasePlan(plan)).toContain(
-      "FULL DESKTOP SHELL (desktop-v*)",
+      "UNIFIED RELEASE - FULL DESKTOP SHELL UPGRADE (desktop-v*)",
     );
 
     expect(() =>
@@ -540,6 +659,145 @@ describe("linger-release skill: evaluateReleasePlan", () => {
         encoding: "utf8",
       });
       expect(helpOut).toContain("check-release-plan.mjs");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies localmodelsTool-only distribution/*.json bumps as incremental (mode=app) without bumping minShellVersion", () => {
+    const dir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-release-localmodels-"),
+    );
+    try {
+      const git = (args: string[]) =>
+        execFileSync("git", args, {
+          cwd: dir,
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      git(["init"]);
+      mkdirSync(path.join(dir, "apps/desktop/distribution"), {
+        recursive: true,
+      });
+      mkdirSync(path.join(dir, "docs/changelog"), { recursive: true });
+
+      const targets = [
+        {
+          target: "darwin-arm64",
+          platform: "darwin",
+          arch: "arm64",
+          py: "python/bin/python3.12",
+        },
+        {
+          target: "linux-x64",
+          platform: "linux",
+          arch: "x64",
+          py: "python/bin/python3.12",
+        },
+        {
+          target: "win32-x64",
+          platform: "win32",
+          arch: "x64",
+          py: "python/python.exe",
+        },
+      ] as const;
+
+      const writeDist = (kitVersion: string, kitSha: string, pgSha = "9") => {
+        for (const t of targets) {
+          writeFileSync(
+            path.join(dir, "apps/desktop/distribution", `${t.target}.json`),
+            JSON.stringify(
+              {
+                platform: t.platform,
+                arch: t.arch,
+                localmodelsTool: {
+                  version: kitVersion,
+                  url: `https://releases.heylinger.com/cli/localmodels/${kitVersion}/${t.target}.tgz`,
+                  sha256: kitSha.repeat(64),
+                  bytes: 2_189_594,
+                  sourceCommit: "a".repeat(40),
+                  manifestSha256: "b".repeat(64),
+                  pythonRuntime: {
+                    package: `@simplexai/localmodels-python-${t.target}`,
+                    version: "3.12.16-r20261026.h111111111111",
+                    url: `https://releases.heylinger.com/cli/localmodels/python/3.12.16-r20261026.h111111111111/${t.target}.tgz`,
+                    sha256: "2".repeat(64),
+                    bytes: 11_374_357,
+                    manifestSha256: "c".repeat(64),
+                    python: t.py,
+                  },
+                },
+                nativeSources: [
+                  {
+                    target: t.target,
+                    file: `native/postgres-${t.target}.tar.gz`,
+                    sha256: pgSha.repeat(64),
+                    bytes: 10_000_000,
+                  },
+                ],
+              },
+              null,
+              2,
+            ),
+          );
+        }
+      };
+
+      writeDist("0.2.0", "1");
+      writeFileSync(
+        path.join(dir, "docs/changelog/releases.json"),
+        JSON.stringify({ schema: 1, releases: [{ version: "0.2.6" }] }),
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "v0.2.6 baseline"]);
+      git(["tag", "desktop-v0.2.6"]);
+
+      // Bump ONLY localmodelsTool thin kit across all 3 distribution files.
+      writeDist("0.2.1", "3");
+      git(["add", "."]);
+      git(["commit", "-m", "bump localmodels pin to 0.2.1"]);
+
+      const kitPlan = evaluateReleasePlan({
+        repoRoot: dir,
+        ghState: {
+          checked: true,
+          latestDesktopTag: "desktop-v0.2.6",
+          channelStatus: "ready",
+          channelError: null,
+          channelManifest: {
+            appVersion: "0.2.6",
+            compat: { minShellVersion: "0.2.6" },
+          },
+          remoteTags: [],
+          draftTags: [],
+        },
+        bundlePlan: {
+          toBuild: [],
+          external: ["localmodels"],
+          reused: ["web", "backend", "node-native-deps", "localmodels-python"],
+        },
+      });
+      expect(kitPlan.mode).toBe("app");
+      expect(kitPlan.shellUpgradeRequired).toBe(false);
+      expect(kitPlan.recommendedMinShellVersion).toBe("0.2.6");
+      expect(kitPlan.changedByBundlePath.localmodels).toBe(3);
+      expect(kitPlan.changedByBundlePath["localmodels-python"]).toBe(0);
+      expect(kitPlan.exactBundlePlan.external).toEqual(["localmodels"]);
+
+      // Changing nativeSources forces mode=desktop + shellUpgradeRequired=true.
+      writeDist("0.2.1", "3", "7");
+      git(["add", "."]);
+      git(["commit", "-m", "bump postgres native archive"]);
+      const pgPlan = evaluateReleasePlan({ repoRoot: dir, offline: true });
+      expect(pgPlan.mode).toBe("desktop");
+      expect(pgPlan.shellUpgradeRequired).toBe(true);
+      expect(pgPlan.shellRequiredFiles).toHaveLength(3);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

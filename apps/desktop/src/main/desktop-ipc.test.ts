@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { IPC, type DesktopChangelogFeed } from "../shared/api.js";
+import {
+  IPC,
+  type DesktopChangelogFeed,
+  type DesktopSettings,
+} from "../shared/api.js";
 import type { BundleUpdaterState } from "./bundle-updater.js";
 import type { ChangelogReader } from "./changelog.js";
 import type { DesktopConfig } from "./config.js";
@@ -91,19 +95,31 @@ const fixture = async (
   };
   let bundleState: BundleUpdaterState = { kind: "idle" };
   let bundleLastCheckSucceeded = false;
+  let bundleManagesUpdates = false;
   const bundleUpdater = {
     ...stubModule("BundleUpdater"),
     state: () => bundleState,
     lastCheckSucceeded: () => bundleLastCheckSucceeded,
+    shouldManageUpdates: () => bundleManagesUpdates,
     check: vi.fn(async () => {}),
   };
   let orchestratorState: OrchestratorState = { kind: "idle" };
+  let completedUpdate:
+    | { readonly version: string; readonly fromVersion?: string }
+    | undefined;
   const orchestrator = {
     ...stubModule("ReleaseOrchestrator"),
     state: () => orchestratorState,
     applyStaged: vi.fn(async () => {}),
     rollbackNotice: () => undefined,
     dismissRollbackNotice: vi.fn(),
+    completedUpdate: () => completedUpdate,
+    dismissCompletedUpdate: vi.fn((version?: string) => {
+      if (!completedUpdate) return;
+      if (version && completedUpdate.version !== version) return;
+      completedUpdate = undefined;
+    }),
+    waitForStaging: vi.fn(async () => {}),
   };
   const diagnostics = {
     ...stubModule("Diagnostics"),
@@ -112,6 +128,7 @@ const fixture = async (
   let alwaysOn = false;
   const power = {
     ...stubModule("PowerGuard"),
+    closedLid: undefined as DesktopSettings["closedLid"],
     alwaysOn: () => alwaysOn,
     active: () => alwaysOn,
     setAlwaysOn: vi.fn((on: boolean) => {
@@ -273,6 +290,16 @@ const fixture = async (
     orchestratorState = state;
     bus.emit("bundle.update_changed", state.kind);
   };
+  const setCompletedUpdate = (
+    next:
+      | { readonly version: string; readonly fromVersion?: string }
+      | undefined,
+  ) => {
+    completedUpdate = next;
+  };
+  const setBundleManagesUpdates = (managed: boolean) => {
+    bundleManagesUpdates = managed;
+  };
   return {
     host,
     bus,
@@ -296,6 +323,8 @@ const fixture = async (
     setShellProgress,
     setBundleUpdate,
     setOrchestrator,
+    setCompletedUpdate,
+    setBundleManagesUpdates,
     invoke,
     invokeSubframe,
     windows,
@@ -715,6 +744,26 @@ describe("DesktopIpcModule language", () => {
 });
 
 describe("DesktopIpcModule settings", () => {
+  it("publishes the native lid result without accepting it as a preference", async () => {
+    const f = await fixture();
+    f.power.closedLid = "starting";
+    expect(
+      await f.invoke(IPC.settingsSet, SERVER, { preventSleep: true }),
+    ).toMatchObject({
+      preventSleep: true,
+      closedLid: "starting",
+    });
+    f.power.closedLid = "failed";
+    f.bus.emit("power.changed");
+    const state = await f.invoke(IPC.settingsGet);
+    expect(state).toMatchObject({ preventSleep: true, closedLid: "failed" });
+    expect(f.send).toHaveBeenCalledWith(IPC.settingsEvent, state);
+    expect(() =>
+      f.invoke(IPC.settingsSet, SERVER, { closedLid: "active" }),
+    ).toThrow();
+    await f.host.stop("quit");
+  });
+
   it("reads, updates, and pushes preventSleep in sync with PowerGuard", async () => {
     const f = await fixture();
     expect(await f.invoke(IPC.settingsGet)).toEqual({
@@ -1153,6 +1202,91 @@ describe("DesktopIpcModule changelog", () => {
       ).toThrow("Not allowed");
     }
     expect(getChangelog).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+
+  it("exposes one-time completedUpdate in updateInfo and clears it via markChangelogSeen", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.2.5" },
+    );
+    f.setCompletedUpdate({ version: "0.2.6", fromVersion: "0.2.5" });
+    expect(await f.invoke(IPC.updateInfo)).toMatchObject({
+      shellVersion: "0.2.5",
+      completedUpdate: { version: "0.2.6", fromVersion: "0.2.5" },
+    });
+
+    const afterSeen = await f.invoke(
+      IPC.updateMarkChangelogSeen,
+      SERVER,
+      "0.2.6",
+    );
+    expect(f.orchestrator.dismissCompletedUpdate).toHaveBeenCalledWith("0.2.6");
+    expect(afterSeen).toMatchObject({ lastSeenChangelogVersion: "0.2.6" });
+    expect(afterSeen).not.toHaveProperty("completedUpdate");
+    await f.host.stop("quit");
+  });
+
+  it("waits for ReleaseOrchestrator staging before resolving updateCheck", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.2.5" },
+    );
+    let resolveStaging!: () => void;
+    f.orchestrator.waitForStaging.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStaging = resolve;
+        }),
+    );
+
+    let settled = false;
+    const checkPromise = Promise.resolve(f.invoke(IPC.updateCheck)).then(() => {
+      settled = true;
+    });
+    await vi.waitFor(() =>
+      expect(f.orchestrator.waitForStaging).toHaveBeenCalledOnce(),
+    );
+    expect(settled).toBe(false);
+
+    resolveStaging();
+    await checkPromise;
+    expect(settled).toBe(true);
+    await f.host.stop("quit");
+  });
+
+  it("routes updateCheck through BundleUpdater when active", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.2.5" },
+    );
+    f.setBundleManagesUpdates(true);
+    await f.invoke(IPC.updateCheck);
+    expect(f.bundleUpdater.check).toHaveBeenCalledOnce();
+    expect(f.updater.check).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+
+  it("emits update.channel_changed on IPC.updateSetChannel only when the channel changes", async () => {
+    const f = await fixture({}, { shellVersion: "0.2.5" });
+    const events: string[] = [];
+    f.bus.on("update.channel_changed", (ch) => events.push(ch));
+
+    // Setting the already-active default channel ("stable") does not emit.
+    await f.invoke(IPC.updateSetChannel, SERVER, "stable");
+    expect(events).toEqual([]);
+
+    // Switching stable -> beta persists config and emits once.
+    const betaInfo = await f.invoke(IPC.updateSetChannel, SERVER, "beta");
+    expect(betaInfo).toMatchObject({ channel: "beta" });
+    expect(f.host.ctx.config.get().updateChannel).toBe("beta");
+    expect(events).toEqual(["beta"]);
+
+    // Switching beta -> canary emits; repeating canary does not.
+    await f.invoke(IPC.updateSetChannel, SERVER, "canary");
+    await f.invoke(IPC.updateSetChannel, SERVER, "canary");
+    expect(events).toEqual(["beta", "canary"]);
+
     await f.host.stop("quit");
   });
 });

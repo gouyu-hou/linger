@@ -38,6 +38,7 @@ func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Ide
 	defer d.clearDiagnosticsStream(stream)
 	connectionCtx, cancelConnection := context.WithCancel(ctx)
 	defer d.cancelPreparedOperations("")
+	defer d.cancelRoomPrefixWarmup()
 	defer d.cancelProviderPrepares(providerPrepareAll, "connection_lost")
 	defer d.cancelSessionCompacts(sessionCompactAll, "connection_lost")
 	defer d.cancelModelInvokes("connection_lost")
@@ -171,8 +172,9 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
 			return errors.New("Provider preparation uses a stale connection epoch")
 		}
+		composeSeq := d.reserveProviderPrepareComposeSeq(command)
 		if err := dispatch.route(command, func() error {
-			return d.handleProviderPrepare(connectionCtx, stream, command)
+			return d.handleProviderPrepareWithComposeSeq(connectionCtx, stream, command, composeSeq)
 		}); err != nil {
 			return err
 		}
@@ -438,6 +440,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.localModelsEngineUpgrade.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsEngineUpgrade))
 	d.localSpeechForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalSpeechForwardCompat))
 	d.prestartRuntimeStages.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePrestartRuntimeStages))
+	d.activityProgress.Store(slices.Contains(command.ServiceFeatures, serviceFeatureActivityProgress))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
 	d.localModelUnavailable.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelUnavailable))
@@ -458,6 +461,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	localModels := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModels)
 	localModelsKit := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitUpdate)
 	d.localModelsKitCurrentEngines.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitCurrentEngines))
+	d.localModelsKitAutoUpdate.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitAutoUpdate))
 	localVoiceAsr := slices.Contains(command.ServiceFeatures, serviceFeatureLocalVoiceAsr)
 	localVoiceTts := slices.Contains(command.ServiceFeatures, serviceFeatureLocalVoiceTts)
 	if err := d.activateStreamAndReplay(ctx, stream, command.ReconcileOperationIDs, localModels, helloRev); err != nil {
@@ -516,6 +520,20 @@ func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, 
 	}
 	d.inventoryMu.Lock()
 	previousDiagnostics := append(json.RawMessage(nil), d.runtimeDiagnostics...)
+	prevAntigravity, prevAntigravityOK := runtimeDiagnosticFor(previousDiagnostics, "antigravity")
+	currAntigravity, currAntigravityOK := runtimeDiagnosticFor(diagnostics, "antigravity")
+	if d.lastReadyAntigravityVersion == "" && prevAntigravityOK && prevAntigravity.Status == "ready" && prevAntigravity.Version != "" {
+		d.lastReadyAntigravityVersion = prevAntigravity.Version
+	}
+	lastReadyVersion := d.lastReadyAntigravityVersion
+	shouldInvalidate := antigravityInventoryChanged(previousDiagnostics, diagnostics, lastReadyVersion)
+	if currAntigravityOK && currAntigravity.Status == "ready" && currAntigravity.Version != "" {
+		d.lastReadyAntigravityVersion = currAntigravity.Version
+	} else if currAntigravityOK && currAntigravity.Status == "error" && currAntigravity.Version != "" && shouldInvalidate {
+		d.lastReadyAntigravityVersion = currAntigravity.Version
+	} else if !currAntigravityOK || currAntigravity.Status == "not_installed" || currAntigravity.Status == "incompatible" {
+		d.lastReadyAntigravityVersion = ""
+	}
 	d.runtimes = append([]string(nil), runtimes...)
 	d.runtimeDiagnostics = append(json.RawMessage(nil), diagnostics...)
 	if observations != nil {
@@ -526,7 +544,7 @@ func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, 
 	payload := append(json.RawMessage(nil), d.runtimeDiagnostics...)
 	d.inventoryMu.Unlock()
 
-	if antigravityInventoryChanged(previousDiagnostics, diagnostics) {
+	if shouldInvalidate {
 		d.InvalidateAntigravityResidents("credentials_changed")
 	}
 
@@ -581,16 +599,35 @@ func runtimeDiagnosticFor(raw json.RawMessage, runtimeType string) (runtimeDiagn
 	return runtimeDiagnosticSummary{}, false
 }
 
-func antigravityInventoryChanged(previous, next json.RawMessage) bool {
+func antigravityInventoryChanged(previous, next json.RawMessage, lastReadyVersion string) bool {
 	prev, prevOK := runtimeDiagnosticFor(previous, "antigravity")
 	curr, currOK := runtimeDiagnosticFor(next, "antigravity")
 	if !prevOK && !currOK {
 		return false
 	}
-	if prev.Status != curr.Status {
+	if !prevOK || !currOK {
 		return true
 	}
-	return prev.Status == "ready" && prev.Version != curr.Version
+	if prev.Status != curr.Status {
+		if (prev.Status == "ready" && curr.Status == "error") || (prev.Status == "error" && curr.Status == "ready") {
+			// Transient diagnostic timeouts or errors must not evict warm
+			// residents unless a changed executable version is observed.
+			knownReadyVersion := lastReadyVersion
+			if knownReadyVersion == "" && prev.Status == "ready" {
+				knownReadyVersion = prev.Version
+			}
+			return knownReadyVersion != "" && curr.Version != "" && knownReadyVersion != curr.Version
+		}
+		return true
+	}
+	switch prev.Status {
+	case "ready":
+		return prev.Version != curr.Version
+	case "error":
+		return lastReadyVersion != "" && curr.Version != "" && lastReadyVersion != curr.Version
+	default:
+		return false
+	}
 }
 
 func (d *Daemon) runtimeInventoryWithRevision() ([]string, json.RawMessage, []transport.RegistrationObservation, uint64) {
@@ -655,6 +692,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.modelInvokeDelta.Store(false)
 		d.sessionCompactUsage.Store(false)
 		d.prestartRuntimeStages.Store(false)
+		d.activityProgress.Store(false)
 		d.localModelLoadingStatus.Store(false)
 		d.browserPairing.Store(false)
 	}
@@ -676,6 +714,8 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 	if d.localModelsKitStream == stream {
 		d.localModelsKitStream = nil
 		d.localModelsKitUpdate.Store(false)
+		d.localModelsKitCurrentEngines.Store(false)
+		d.localModelsKitAutoUpdate.Store(false)
 	}
 	if d.localSpeechStream == stream {
 		d.localSpeechStream = nil
@@ -793,6 +833,28 @@ func (d *Daemon) negotiatedPrestartStatus(event protocol.Event) protocol.Event {
 	return event
 }
 
+// negotiatedActivityProgress strips structured progress fields from activity
+// frames when replaying or delivering to an Agent Service without
+// serviceFeatureActivityProgress.
+func (d *Daemon) negotiatedActivityProgress(event protocol.Event) protocol.Event {
+	if d.activityProgress.Load() || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"progress"`)) {
+		return event
+	}
+	var body map[string]any
+	if json.Unmarshal(event.Payload, &body) != nil {
+		return event
+	}
+	kind, _ := body["type"].(string)
+	if (kind != "activity.started" && kind != "activity.updated") || body["progress"] == nil {
+		return event
+	}
+	delete(body, "progress")
+	if rewritten, err := json.Marshal(body); err == nil {
+		event.Payload = rewritten
+	}
+	return event
+}
+
 func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stream, operationIDs []string) error {
 	events, err := d.ledger.Replay(ctx, operationIDs)
 	if err != nil {
@@ -808,6 +870,7 @@ func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stre
 		event = downgradeUnsupportedUsageProviders(event, usageFeatures)
 		event = downgradeUnsupportedFailureCode(event, allowByokAuthFailed)
 		event = d.negotiatedPrestartStatus(event)
+		event = d.negotiatedActivityProgress(event)
 		if err := stream.Send(ctx, event); err != nil {
 			return err
 		}
@@ -971,6 +1034,7 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 	event = downgradeUnsupportedUsageProviders(event, d.usageProviderFeatures())
 	event = downgradeUnsupportedFailureCode(event, d.byokAuthenticationFailed.Load())
 	event = d.negotiatedPrestartStatus(event)
+	event = d.negotiatedActivityProgress(event)
 	sendStartedAt := time.Now()
 	_ = d.operationStream.Send(ctx, event)
 	return connectionLockWait, time.Since(sendStartedAt)

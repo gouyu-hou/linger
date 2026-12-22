@@ -16,6 +16,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/agents/get", nil, a.getAgent),
 		route(http.MethodPost, "/api/agent/v1/agents/updates", nil, a.updateAgent),
 		route(http.MethodPost, "/api/agent/v1/apps/account", nil, a.resolveConnectorAccount),
+		route(http.MethodPost, "/api/agent/v1/apps/confirmations/withdraw", nil, a.withdrawConnectorConfirmation),
 		route(http.MethodPost, "/api/agent/v1/apps/auto-reminders/list", nil, a.listConnectorAutoReminders),
 		route(http.MethodPost, "/api/agent/v1/apps/auto-reminders/set", nil, a.setConnectorAutoReminders),
 		route(http.MethodPost, "/api/agent/v1/apps/connections", nil, a.listAgentConnectedApps),
@@ -30,6 +31,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/computer/browser-connection", nil, a.requestAgentBrowserConnection),
 		route(http.MethodPost, "/api/agent/v1/computer/permissions/request", nil, a.requestAgentComputerPermissions),
 		route(http.MethodPost, "/api/agent/v1/computer/permissions/status", nil, a.getAgentComputerPermissions),
+		route(http.MethodPost, "/api/agent/v1/computer/progress-screenshot", nil, a.postAgentComputerProgressScreenshot),
 		route(http.MethodPost, "/api/agent/v1/creation-approval-requests", nil, a.submitAgentCreationApprovalRequest),
 		route(http.MethodPost, "/api/agent/v1/direct-messages", nil, a.sendAgentDirectMessage),
 		route(http.MethodPost, "/api/agent/v1/document-comments/replies", nil, a.replyAgentDocumentComment),
@@ -73,6 +75,10 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/web/connect", nil, a.connectAgentWebBackend),
 		route(http.MethodPost, "/api/agent/v1/web/open", nil, a.openAgentWebPage),
 		route(http.MethodPost, "/api/agent/v1/web/search", nil, a.searchAgentWeb),
+		route(http.MethodPost, "/api/agent/v1/web/site-authorizations/check", nil, a.checkAgentWebSiteAuthorization),
+		route(http.MethodPost, "/api/agent/v1/web/site-receipts", nil, a.recordAgentWebSiteReceipt),
+		route(http.MethodPost, "/api/agent/v1/web/local-search/config", nil, a.configureAgentWebLocalSearch),
+		route(http.MethodPost, "/api/agent/v1/web/search-notices", nil, a.recordAgentWebSearchNotice),
 	}
 }
 

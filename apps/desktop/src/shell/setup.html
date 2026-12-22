@@ -5080,7 +5080,7 @@
             ></span>
             <div class="text">
               <strong data-t="preventSleep"></strong
-              ><span class="sub" data-t="preventSleepHint"></span>
+              ><span class="sub" id="sleep-hint"></span>
             </div>
             <button
               class="switch"
@@ -5137,9 +5137,9 @@
         '<svg viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.6 9.6 3.6" fill="none" stroke="#fff" stroke-width="1.8"/></svg>';
       // Each model's mark, as on the app's Local models page
       // (apps/web/src/features/local-models/local-model-brand-icon.tsx,
-      // resolveModelBrand): the maker's logo for its family, else the
-      // publisher's for its Hugging Face organization or id prefix, else a
-      // plain layered mark. The logos are that page's own files, served here
+      // resolveModelBrand): the publisher's logo for its id prefix, else the
+      // maker's for its family, else the publisher's for its Hugging Face
+      // organization, else a plain layered mark. The logos are that page's own files, served here
       // at model-logo/<file> (src/main/model-logos.ts). A full-bleed logo
       // fills its tile; the rest sit small on a neutral one.
       const logo = (id, file, fullBleed = false) => ({ id, file, fullBleed });
@@ -5161,16 +5161,33 @@
         "thinkingmachines.png",
         true,
       );
+      const LOYAL_AI_LOGO = logo("loyalai", "loyalai.webp", true);
       const PUBLISHER_LOGOS = {
+        conwayresearch: LOYAL_AI_LOGO,
         inclusionai: logo("inclusionai", "inclusionai.png", true),
+        liquidai: logo("liquidai", "liquidai.webp"),
+        loyalai: LOYAL_AI_LOGO,
+        nanbeige: logo("nanbeige", "nanbeige.webp", true),
+        nvidia: logo("nvidia", "nvidia.webp"),
+        openbmb: logo("openbmb", "openbmb.webp"),
         "ornith-ai": logo("ornith", "ornith.png", true),
+        "prism-ml": logo("prismml", "prismml.webp"),
         thinkingmachines: THINKING_MACHINES_LOGO,
+        ukisai: logo("ukisai", "ukisai.webp", true),
         xhtoken: logo("xhtoken", "xhtoken.png"),
       };
       const ID_PREFIX_LOGOS = [
         ["ornith-", PUBLISHER_LOGOS["ornith-ai"]],
         ["spark-", PUBLISHER_LOGOS.xhtoken],
         ["ling-", PUBLISHER_LOGOS.inclusionai],
+        ["minicpm", PUBLISHER_LOGOS.openbmb],
+        ["nanbeige", PUBLISHER_LOGOS.nanbeige],
+        ["nemotron-", PUBLISHER_LOGOS.nvidia],
+        ["lfm", PUBLISHER_LOGOS.liquidai],
+        ["ternary-bonsai-", PUBLISHER_LOGOS["prism-ml"]],
+        ["underdog-", LOYAL_AI_LOGO],
+        ["swift-qwen", PUBLISHER_LOGOS.ukisai],
+        ["qwen", FAMILY_LOGOS.qwen],
       ];
       const DEFAULT_MODEL_MARK =
         '<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 3.25 16.5 7 10 10.75 3.5 7 10 3.25Z" fill="currentColor" fill-opacity=".09" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M3.5 10.5 10 14.25l6.5-3.75M3.5 13.75 10 17.5l6.5-3.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" stroke-opacity=".75"/></svg>';
@@ -5178,6 +5195,11 @@
         if (!option) return undefined;
         // `featured` is set only for Inkling 2 Mini (setup-models.ts).
         if (option.featured) return THINKING_MACHINES_LOGO;
+        const id = String(option.library ?? "")
+          .split(":")[0]
+          .toLowerCase();
+        const byId = ID_PREFIX_LOGOS.find(([prefix]) => id.startsWith(prefix));
+        if (byId) return byId[1];
         if (option.family && option.family !== "other") {
           return Object.hasOwn(FAMILY_LOGOS, option.family)
             ? FAMILY_LOGOS[option.family]
@@ -5189,10 +5211,7 @@
         ) {
           return PUBLISHER_LOGOS[option.sourceOrg];
         }
-        const id = String(option.library ?? "")
-          .split(":")[0]
-          .toLowerCase();
-        return ID_PREFIX_LOGOS.find(([prefix]) => id.startsWith(prefix))?.[1];
+        return undefined;
       };
       // The tile's brand (`data-brand`, "default" without a logo) and mark.
       const modelBrand = (option) => {
@@ -5360,6 +5379,20 @@
       // quality peers are the ones docs/local-inference.md names.
       const GB = 1024 ** 3;
       const MEMORY_SIZES = [16, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512];
+      const VRAM_SIZES = [6, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 192, 256];
+      // Firmware and iGPU reservations leave a 64 GB PC at ~63.4 GiB; snap
+      // totals within 6% of a standard tier so a host never prints its own
+      // tier as the missing requirement.
+      const HARDWARE_RESERVATION_RATIO = 0.06;
+      const nominalMemoryBytes = (total, sizes) => {
+        if (!total) return 0;
+        const snapped = sizes.find(
+          (gb) =>
+            total <= gb * GB &&
+            gb * GB - total <= gb * GB * HARDWARE_RESERVATION_RATIO,
+        );
+        return snapped ? snapped * GB : total;
+      };
       const QUALITY_PEERS = [
         [/^inkling-2-mini/, "≈ Sonnet 4.6"],
         [/^spark-x2\.6-4b-q4km/, "≈ Gemini 2.5 Pro"],
@@ -5469,15 +5502,66 @@
         option.decodeTokS != null
           ? "~" + Math.round(option.decodeTokS) + " tok/s"
           : "–";
-      // What a model too large for this computer needs: memory as a
-      // computer is sold with it, of which a model may use three quarters.
-      const needsText = (option, total) => {
-        if (!option.tooLarge) return t("needsFreeMemory");
-        const wanted = (option.needsMemoryBytes ?? option.memoryBytes) / 0.75;
+      // What a model that cannot run on this computer needs: non-memory
+      // blockers first, discrete GPU VRAM by actual card size, and system or
+      // unified memory rounded to a common computer tier (of which a model may
+      // use three quarters) with tolerance for hardware-reserved RAM.
+      const needsText = (option, total, gpuTotal) => {
+        if (option.unavailableCode === "GPU_UNSUPPORTED") {
+          return t("needsGpuUnsupported");
+        }
+        if (option.unavailableCode === "DRIVER_UPDATE_REQUIRED") {
+          return t("needsDriverUpdate");
+        }
+        if (option.unavailableCode === "DISK_INSUFFICIENT") {
+          return option.needsMemoryBytes > 0
+            ? t("needsDiskSpace", {
+                size: String(Math.ceil(option.needsMemoryBytes / GB)),
+              })
+            : t("needsMoreDiskSpace");
+        }
+        if (
+          option.unavailableCode === "PLATFORM_UNSUPPORTED" ||
+          option.unavailableCode === "RUNTIME_DEPENDENCY_MISSING" ||
+          option.unavailableCode === "UNAVAILABLE"
+        ) {
+          return t("localNotAvailable");
+        }
+        if (!option.tooLarge) {
+          return option.memoryKind === "vram"
+            ? t("needsFreeGpuMemory")
+            : t("needsFreeMemory");
+        }
+        const needed = option.needsMemoryBytes ?? option.memoryBytes;
+        if (option.memoryKind === "vram") {
+          if (!needed && !gpuTotal) return t("needsFreeGpuMemory");
+          const effectiveGpuTotal = nominalMemoryBytes(gpuTotal, VRAM_SIZES);
+          const vramSize =
+            VRAM_SIZES.find(
+              (gb) =>
+                gb * GB >= needed &&
+                (!effectiveGpuTotal || gb * GB > effectiveGpuTotal),
+            ) ??
+            Math.max(
+              Math.ceil(needed / GB),
+              effectiveGpuTotal ? Math.ceil(effectiveGpuTotal / GB) + 1 : 1,
+            );
+          return t("needsGpuMemory", {
+            size: String(vramSize),
+          });
+        }
+        const wanted = needed / 0.75;
+        const effectiveTotal = nominalMemoryBytes(total, MEMORY_SIZES);
         const size =
           MEMORY_SIZES.find(
-            (gb) => gb * GB >= wanted && (!total || gb * GB > total),
-          ) ?? Math.ceil(wanted / GB);
+            (gb) =>
+              gb * GB >= wanted &&
+              (!effectiveTotal || gb * GB > effectiveTotal),
+          ) ??
+          Math.max(
+            Math.ceil(wanted / GB),
+            effectiveTotal ? Math.ceil(effectiveTotal / GB) + 1 : 1,
+          );
         return t("needsComputer", {
           size: String(size),
         });
@@ -7937,7 +8021,14 @@
       // is here and the memory it takes on this computer.
       // While this computer is still checked it is the card's outline,
       // quietly shimmering, and fills in once the check answers.
-      const renderModelCard = (local, models, option, busy, pending) => {
+      const renderModelCard = (
+        local,
+        models,
+        option,
+        busy,
+        pending,
+        localUsable,
+      ) => {
         const options = models.models ?? [];
         const total = models.totalMemoryBytes ?? models.memoryBytes;
         const gpuTotal = models.gpuTotalMemoryBytes;
@@ -7978,8 +8069,16 @@
           icon.innerHTML = brand.html;
         }
         icon.hidden = !pending && !option;
-        $("model-change").hidden = !pending && options.length < 2;
-        $("model-change").disabled = busy || pending || held;
+        const hasFitting = options.some((item) => item.fits);
+        const canChangeModel =
+          !pending &&
+          !held &&
+          Boolean(localUsable) &&
+          hasFitting &&
+          options.length >= 2;
+        $("model-change").hidden = !pending && !canChangeModel;
+        $("model-change").disabled = busy || pending || !canChangeModel;
+        if (!canChangeModel && sheetOpen) closeSheet(false);
         // The answer fades in over the outline.
         if (wasPending && !pending && !mcard.hidden)
           for (const part of mcard.children)
@@ -8230,10 +8329,12 @@
       const renderPicker = (models, chosen, busy) => {
         const options = models.state === "checked" ? (models.models ?? []) : [];
         const total = models.totalMemoryBytes ?? models.memoryBytes;
+        const gpuTotal = models.gpuTotalMemoryBytes;
         $("model-sheet-title").textContent = t("pickerTitleComputer");
         const key = JSON.stringify([
           options,
           total,
+          gpuTotal,
           document.documentElement.lang,
         ]);
         const list = $("model-list");
@@ -8318,7 +8419,7 @@
                       )
                     : ""
                 }</span>`
-              : `<span class="needs">${esc(needsText(option, total))}</span>`;
+              : `<span class="needs">${esc(needsText(option, total, gpuTotal))}</span>`;
             const rowTitle =
               option.displayName || displayModelName(option, showEngine);
             return `<button type="button" class="mrow" role="radio"
@@ -8368,7 +8469,8 @@
           (row) => !row.disabled,
         );
       const openSheet = () => {
-        if (sheetOpen) return;
+        if (sheetOpen || $("model-change").disabled || $("model-change").hidden)
+          return;
         sheetOpen = true;
         $("model-sheet").hidden = false;
         $("model-change").setAttribute("aria-expanded", "true");
@@ -8508,37 +8610,6 @@
       let profileAvatarError = "";
       let profileAvatarProcessing = false;
 
-      const decodeProfileImage = async (file) => {
-        if (typeof createImageBitmap === "function") {
-          const bitmap = await createImageBitmap(file);
-          return {
-            source: bitmap,
-            width: bitmap.width,
-            height: bitmap.height,
-            close: () => bitmap.close?.(),
-          };
-        }
-        const url = URL.createObjectURL(file);
-        try {
-          const img = await new Promise((resolve, reject) => {
-            const image = new Image();
-            image.onload = () => resolve(image);
-            image.onerror = () =>
-              reject(new Error(t("profileAvatarUnreadable")));
-            image.src = url;
-          });
-          return {
-            source: img,
-            width: img.naturalWidth || img.width,
-            height: img.naturalHeight || img.height,
-            close: () => URL.revokeObjectURL(url),
-          };
-        } catch (error) {
-          URL.revokeObjectURL(url);
-          throw error;
-        }
-      };
-
       // Matches apps/web/src/features/settings/profile-image.ts prepareProfileImage(file, true).
       const prepareProfileAvatar = async (file) => {
         if (!ALLOWED_AVATAR_TYPES.has(file.type)) {
@@ -8547,37 +8618,43 @@
         if (file.size > MAX_AVATAR_FILE_BYTES) {
           throw new Error(t("profileAvatarTooLarge"));
         }
-        let decoded;
+        let bitmap;
         try {
-          decoded = await decodeProfileImage(file);
+          if (typeof createImageBitmap !== "function") {
+            // This page's CSP allows only 'self' and data: images, so a blob URL
+            // fallback could never load. Report the image as unreadable instead
+            // of dead-ending on the page's own Content-Security-Policy.
+            throw new Error(t("profileAvatarUnreadable"));
+          }
+          bitmap = await createImageBitmap(file);
         } catch {
           throw new Error(t("profileAvatarUnreadable"));
         }
         try {
-          if (!decoded.width || !decoded.height) {
+          if (!bitmap.width || !bitmap.height) {
             throw new Error(t("profileAvatarUnreadable"));
           }
           const canvas = document.createElement("canvas");
           const ratio = Math.min(
             1,
-            MAX_AVATAR_DIMENSION / Math.max(decoded.width, decoded.height),
+            MAX_AVATAR_DIMENSION / Math.max(bitmap.width, bitmap.height),
           );
-          canvas.width = Math.max(1, Math.round(decoded.width * ratio));
-          canvas.height = Math.max(1, Math.round(decoded.height * ratio));
+          canvas.width = Math.max(1, Math.round(bitmap.width * ratio));
+          canvas.height = Math.max(1, Math.round(bitmap.height * ratio));
           const context = canvas.getContext("2d");
           if (!context) {
             throw new Error(t("profileAvatarUnreadable"));
           }
           context.fillStyle = "#fff";
           context.fillRect(0, 0, canvas.width, canvas.height);
-          context.drawImage(decoded.source, 0, 0, canvas.width, canvas.height);
+          context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
           for (const quality of [0.85, 0.7, 0.5]) {
             const image = canvas.toDataURL("image/jpeg", quality);
             if (image.length <= MAX_AVATAR_DATA_URL_LENGTH) return image;
           }
           throw new Error(t("profileAvatarTooDetailed"));
         } finally {
-          decoded.close();
+          bitmap.close?.();
         }
       };
 
@@ -8829,7 +8906,9 @@
           option,
           busy,
           pending && !behind,
+          localUsable,
         );
+        if ((!settings || source !== "local") && sheetOpen) closeSheet(false);
         if (!option && !held && !pending) {
           setText($("local-model-why"), unavailableText);
           $("local-model-why-row").hidden = !unavailableText;
@@ -9413,6 +9492,17 @@
         $("connect").textContent = t(state.enrolled ? "continue" : "connect");
 
         $("sleep").setAttribute("aria-checked", String(state.preventSleep));
+        $("sleep-hint").textContent = t(
+          state.closedLid === "failed"
+            ? state.preventSleep
+              ? "closedLidFailed"
+              : "powerRestoreFailed"
+            : state.closedLid === "starting"
+              ? "closedLidStarting"
+              : state.closedLid
+                ? "closedLidHint"
+                : "preventSleepHint",
+        );
         $("login").setAttribute("aria-checked", String(state.openAtLogin));
         for (const [id, text] of Object.entries(PERMISSIONS)) {
           const status = state.permissions?.[id] ?? "unknown";

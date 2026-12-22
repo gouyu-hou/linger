@@ -57,11 +57,27 @@ export function ConnectedAppsPage() {
   const t = useT();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedApp = searchParams.get("app");
+  const requestedCategory = searchParams.get("category");
   const apps = useQuery(externalAppsQueryOptions(client));
   const connections = useQuery(externalConnectionsQueryOptions(client));
   const webSearch = useQuery(webSearchBackendsQueryOptions(client));
-  const [filter, setFilter] = useState("all");
+  const filter = requestedCategory ?? "all";
   const [connectedOnly, setConnectedOnly] = useState(false);
+
+  function selectFilter(nextFilter: string) {
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        if (nextFilter === "all") {
+          next.delete("category");
+        } else {
+          next.set("category", nextFilter);
+        }
+        return next;
+      },
+      { replace: true },
+    );
+  }
   // TeamHub lists only Connections that are not revoked.
   const visibleConnections = connections.data?.connections ?? [];
   const allApps = apps.data?.apps ?? [];
@@ -109,13 +125,19 @@ export function ConnectedAppsPage() {
   const searchBackends = connectedOnly
     ? connectedWebSearchBackends(allSearchBackends)
     : shownWebSearchBackends(allSearchBackends);
-  // DuckDuckGo needs no key, so Connected only always keeps the section.
-  const showSearch = effectiveFilter === "all" || searchFilter;
+  const showSearch =
+    searchFilter ||
+    (effectiveFilter === "all" &&
+      (!connectedOnly ||
+        searchBackends.length > 0 ||
+        webSearch.isPending ||
+        Boolean(webSearch.error)));
   const showApps =
     !searchFilter &&
     (selectedGroupApps !== undefined ||
       !filteredApps ||
-      filteredApps.length > 0);
+      filteredApps.length > 0 ||
+      !showSearch);
 
   function renderApp(app: TeamHubExternalApp) {
     return (
@@ -195,7 +217,7 @@ export function ConnectedAppsPage() {
                     aria-pressed={item.id === effectiveFilter}
                     className="select-pill shrink-0"
                     key={item.id}
-                    onClick={() => setFilter(item.id)}
+                    onClick={() => selectFilter(item.id)}
                     type="button"
                   >
                     {item.label}

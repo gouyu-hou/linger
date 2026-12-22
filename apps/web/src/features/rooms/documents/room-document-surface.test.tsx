@@ -42,7 +42,10 @@ import { openLocalDocumentSession } from "@/test/local-document-session";
 
 import * as collaboration from "./room-document-collaboration";
 import { UnifiedDocumentPage } from "./room-document-surface";
-import { serveWikiDocuments } from "@/features/wiki/wiki.test-support";
+import {
+  deferred,
+  serveWikiDocuments,
+} from "@/features/wiki/wiki.test-support";
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 import {
   commentActor,
@@ -226,6 +229,9 @@ describe("Unified Document legacy convergence", () => {
         `/t/tenant-northstar/documents/${document.id}`,
       );
       expect(
+        screen.getByRole("main").closest(".workspace-route-enter"),
+      ).toBeNull();
+      expect(
         screen.getByRole("complementary", { name: "Wiki sidebar" }),
       ).toBeVisible();
       expect(
@@ -403,6 +409,54 @@ describe("Unified Document legacy convergence", () => {
     },
   );
 
+  it("keeps the Wiki opening placeholder until the published Markdown is ready", async () => {
+    const runtime = createDocumentTestRuntime();
+    const page = await seedRoomUpload(runtime, "wiki-loading", {
+      file: new File(["Page content."], "overview.md", {
+        type: "text/markdown",
+      }),
+      representationFormat: "markdown",
+    });
+    page.from = [
+      {
+        binding_kind: "wiki_page",
+        context_id: "wiki",
+        page_key: "projects/overview.md",
+      },
+    ];
+    serveWikiDocuments(runtime).mockResolvedValue({
+      items: [page],
+      page: { has_more: false },
+    });
+    const preview = deferred<void>();
+    const request = vi.fn(async () => {
+      await preview.promise;
+      return {
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        preview_url:
+          "https://preview.example.test/v0/document-previews/token/overview.md",
+      };
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/document-versions/{documentVersionId}/preview-sessions",
+      request,
+    );
+    renderUnifiedDocumentPage(
+      runtime,
+      `/t/tenant-northstar/documents/${page.id}`,
+    );
+    const opening = () =>
+      screen.queryByRole("status", { name: "Opening document" });
+    expect(opening()).toBeInTheDocument();
+    await waitFor(() => expect(request).toHaveBeenCalled());
+    expect(opening()).toBeInTheDocument();
+    expect(screen.queryByText("Loading preview…")).toBeNull();
+    preview.resolve();
+    expect(await screen.findByText("Page content.")).toBeVisible();
+    expect(opening()).toBeNull();
+  });
+
   it("keeps legacy Wiki pages read-only and hides collaboration controls even with writable metadata", async () => {
     const runtime = createDocumentTestRuntime();
 
@@ -429,6 +483,81 @@ describe("Unified Document legacy convergence", () => {
       within(actions).queryByRole("status", {
         name: /people in this document/,
       }),
+    ).toBeNull();
+  });
+
+  it.each([
+    ["speech.md", "topics/speech.md"],
+    ["../projects/demo.md", "projects/demo.md"],
+  ])("opens %s from a published Markdown Wiki page", async (href, pageKey) => {
+    await import("@/components/read-only-blocknote-document");
+    const runtime = createDocumentTestRuntime();
+    const source = await seedRoomUpload(runtime, "wiki-published", {
+      file: new File(
+        [`## Related\n\n- [Read more](${href}#overview)`],
+        "models.md",
+        { type: "text/markdown" },
+      ),
+      representationFormat: "markdown",
+    });
+    const target = await seedRoomUpload(runtime, "wiki-destination", {
+      file: new File(["# Overview\n\nLinked content."], "overview.md", {
+        type: "text/markdown",
+      }),
+      representationFormat: "markdown",
+    });
+    const binding = { binding_kind: "wiki_page" as const, context_id: "wiki" };
+    source.from = [{ ...binding, page_key: "topics/models.md" }];
+    target.from = [{ ...binding, page_key: pageKey }];
+    serveWikiDocuments(runtime).mockResolvedValue({
+      items: [source, target],
+      page: { has_more: false },
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/document-versions/{documentVersionId}/preview-sessions",
+      () => ({
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        preview_url:
+          "https://preview.example.test/v0/document-previews/token/models.md",
+      }),
+    );
+    const { router } = renderUnifiedDocumentPage(
+      runtime,
+      `/t/tenant-northstar/documents/${source.id}`,
+    );
+    const link = await screen.findByRole("link", { name: "Read more" });
+    expect(link).toHaveAttribute("href", `${href}#overview`);
+    const destination = deferred<TeamHubDocument>();
+    runtime.server.on(
+      "GET",
+      "/v0/documents/{documentId}",
+      () => destination.promise,
+    );
+    runtime.server.on("POST", "/v0/documents/{documentId}/open", async () => ({
+      document: await destination.promise,
+    }));
+    expect(fireEvent.click(link)).toBe(false);
+    expect(screen.getByText("Opening Wiki page...")).toHaveClass("absolute");
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(
+        `/t/tenant-northstar/documents/${target.id}`,
+      ),
+    );
+    expect(router.state.location.hash).toBe("#overview");
+    expect(
+      await screen.findByRole("status", { name: "Opening document" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("complementary", { name: "Wiki sidebar" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("main").closest(".workspace-route-enter"),
+    ).toBeNull();
+    destination.resolve(target);
+    expect(await screen.findByText("Linked content.")).toBeVisible();
+    expect(
+      screen.queryByRole("status", { name: "Opening document" }),
     ).toBeNull();
   });
 
@@ -954,16 +1083,21 @@ describe("Unified Document page", () => {
       runtime,
       "upload-wiki-source-stable-route",
       {
-        file: new File(["# Source notes\n\nStable bytes."], "source.md", {
-          type: "text/markdown",
-        }),
+        file: new File(
+          ["# Source notes\n\nStable bytes.\n\n[Guide](guide.md)"],
+          "source.md",
+          {
+            type: "text/markdown",
+          },
+        ),
         representationFormat: "markdown",
       },
       "tenant-northstar",
     );
     const previewSession = vi.fn(() => ({
       expires_at: new Date(Date.now() + 60_000).toISOString(),
-      preview_url: "https://preview.example.test/source.md",
+      preview_url:
+        "https://preview.example.test/v0/document-previews/token/source.md",
     }));
     runtime.server.on(
       "POST",
@@ -980,6 +1114,10 @@ describe("Unified Document page", () => {
       await screen.findByRole("heading", { name: "Source notes" }),
     ).toBeVisible();
     expect(screen.getByText("Stable bytes.")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Guide" })).toHaveAttribute(
+      "href",
+      "https://preview.example.test/v0/document-previews/token/guide.md",
+    );
     expect(
       runtime.server.requestsTo(
         "POST",

@@ -57,6 +57,22 @@ export const chatMessages = defineMessages("chat", {
     "<author>{author}</author> set up {before} as <agent>{agent}</agent>",
   noticeAgentUpdated:
     "<author>{author}</author> updated <agent>{agent}</agent>",
+  noticeWebSiteAccess: {
+    one: "<author>{author}</author> read {count} page on {site} using your signed-in browser",
+    other:
+      "<author>{author}</author> read {count} pages on {site} using your signed-in browser",
+  },
+  noticeWebSearchSetupTip: "Searched via local and free sources",
+  noticeWebSearchQuotaTip:
+    "{backend} quota reached — switched to local and free search",
+  noticeWebSearchQuotaTipGeneric:
+    "Search provider quota reached — switched to local and free search",
+  noticeWebSearchConfigureLink: "Configure Web search",
+  noticeWebSearchManageLink: "Manage Web search",
+  noticeWebLocalSearchUpdated:
+    "<author>{author}</author> updated local search ({sources} · {limit} results)",
+  noticeWebLocalSearchDisabled:
+    "<author>{author}</author> disabled local search",
   noticeFieldName: "name",
   noticeFieldDescription: "description",
   noticeFieldPrompt: "prompt",
@@ -137,6 +153,11 @@ export const chatMessages = defineMessages("chat", {
   meetingNotes: "Meeting notes",
   meetingSummary: "Meeting summary",
   pullingKeyPoints: "Pulling the key points out of the transcript…",
+  recoveringNotes: "Restoring the transcript before generating meeting notes…",
+  partialNotesReady:
+    "Meeting notes are ready. Some speech was missing from the transcript.",
+  partialNotesSoon:
+    "Preparing notes from the available transcript in <link>Library › Meetings</link>…",
   fullNotesReady: "Full meeting notes are ready",
   fullNotesSoon:
     "Full meeting notes in a few minutes, in <link>Library › Meetings</link>",

@@ -641,6 +641,18 @@ class LocalASRStream implements ASRStream {
     }
   }
 
+  get belowDecodeThresholdAfterPause(): boolean {
+    // Allow a full minimum speech window for a weak onset to resume. Preserve
+    // the segment and pre-roll so another window can still complete the word.
+    return (
+      this.inSpeech &&
+      !this.turnOpen &&
+      this.pendingFinals === 0 &&
+      this.segmentSpeechSamples < MINIMUM_SPEECH_SAMPLES &&
+      this.trailingSilenceSamples >= MINIMUM_SPEECH_SAMPLES
+    );
+  }
+
   async finalize(): Promise<void> {
     if (this.closed || this.finishing) return;
     if (this.failure) throw asError(this.failure);
@@ -1152,7 +1164,7 @@ class LocalASRStream implements ASRStream {
             startOffsetMs: segStartMs,
             endOffsetMs: endMs,
             committedThroughMs: Math.max(segStartMs, this.maxFinalEndMs),
-            text,
+            ...outcome,
           });
           return outcome;
         } catch (error) {
@@ -1403,6 +1415,7 @@ class LocalASRStream implements ASRStream {
           endOffsetMs: targetEndMs,
           committedThroughMs: targetEndMs,
           text,
+          ...(result.language ? { language: result.language } : {}),
         });
         this.maxFinalEndMs = Math.max(this.maxFinalEndMs, targetEndMs);
         this.lastProgressMs = Math.max(this.lastProgressMs, targetEndMs);

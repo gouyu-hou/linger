@@ -75,6 +75,7 @@ type Account struct {
 	ProfileOrganizationUserManaged bool               `json:"profile_organization_user_managed"`
 	ProfileUpdatedAt               pgtype.Timestamptz `json:"profile_updated_at"`
 	WorkItemLastNumber             int64              `json:"work_item_last_number"`
+	GenerationLanguage             pgtype.Text        `json:"generation_language"`
 }
 
 type ActiveRoomMember struct {
@@ -1390,6 +1391,7 @@ type PersonalProfileRevision struct {
 	SourceProfileGenerationID pgtype.Text        `json:"source_profile_generation_id"`
 	SourceApps                []string           `json:"source_apps"`
 	Profile                   []byte             `json:"profile"`
+	Language                  pgtype.Text        `json:"language"`
 }
 
 type PersonalWiki struct {
@@ -2147,6 +2149,16 @@ type VoiceTranscriptUncertainty struct {
 	RecoveredAt      pgtype.Timestamptz `json:"recovered_at"`
 }
 
+type WebLocalSearchPreference struct {
+	TenantID     string             `json:"tenant_id"`
+	HumanActorID string             `json:"human_actor_id"`
+	Enabled      bool               `json:"enabled"`
+	Sources      []string           `json:"sources"`
+	FreeSources  []string           `json:"free_sources"`
+	ResultLimit  int32              `json:"result_limit"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
 type WebSearchKey struct {
 	Backend          string             `json:"backend"`
 	ApiKeyCiphertext []byte             `json:"api_key_ciphertext"`
@@ -2158,10 +2170,45 @@ type WebSearchKey struct {
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
+type WebSearchNoticeThrottle struct {
+	TenantID     string             `json:"tenant_id"`
+	HumanActorID string             `json:"human_actor_id"`
+	NoticeKind   string             `json:"notice_kind"`
+	LastPostedAt pgtype.Timestamptz `json:"last_posted_at"`
+}
+
 type WebSearchSetting struct {
-	Singleton      bool               `json:"singleton"`
-	DefaultBackend pgtype.Text        `json:"default_backend"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	Singleton         bool               `json:"singleton"`
+	DefaultBackend    pgtype.Text        `json:"default_backend"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	AllowProviderOpen bool               `json:"allow_provider_open"`
+}
+
+type WebSiteAccessReceipt struct {
+	ID           string             `json:"id"`
+	TenantID     string             `json:"tenant_id"`
+	RoomID       string             `json:"room_id"`
+	AgentActorID string             `json:"agent_actor_id"`
+	RunKey       string             `json:"run_key"`
+	SiteDomain   string             `json:"site_domain"`
+	PageCount    int32              `json:"page_count"`
+	MessageID    string             `json:"message_id"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
+type WebSiteAuthorization struct {
+	ID           string             `json:"id"`
+	TenantID     string             `json:"tenant_id"`
+	HumanActorID string             `json:"human_actor_id"`
+	AgentActorID string             `json:"agent_actor_id"`
+	SiteDomain   string             `json:"site_domain"`
+	Scope        string             `json:"scope"`
+	Status       string             `json:"status"`
+	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	RevokedAt    pgtype.Timestamptz `json:"revoked_at"`
 }
 
 type WikiCurrentSource struct {

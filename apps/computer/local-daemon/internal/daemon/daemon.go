@@ -97,6 +97,15 @@ type Options struct {
 	// RuntimeSetup installs or updates managed local runtimes and drives their
 	// browser OAuth and API key flows.
 	RuntimeSetup RuntimeSetupManager
+	// WarmupRoomPrefix runs one detached Layer-2 cold-Room ephemeral prefix
+	// warm-up turn for a single-Agent PolyStrata Meta Room. Nil disables it.
+	WarmupRoomPrefix func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
+	// ProbeRoomWarmupCapabilities probes the loaded PolyStrata server for model
+	// to gate Layer-2 warm-up on hardware, offload, and anti-eviction status.
+	ProbeRoomWarmupCapabilities func(ctx context.Context, model string) localmodels.PolyStrataWarmupCapabilities
+	// HostRAMBytes returns host total RAM in bytes as a fallback when PolyStrata
+	// status omits hardware RAM metadata.
+	HostRAMBytes func() uint64
 }
 
 type OperationResolver interface {
@@ -204,6 +213,9 @@ type Daemon struct {
 	// localModelsKitCurrentEngines holds whether the current Agent Service
 	// declared serviceFeatureLocalModelsKitCurrentEngines in its welcome.
 	localModelsKitCurrentEngines atomic.Bool
+	// localModelsKitAutoUpdate holds whether the current Agent Service declared
+	// serviceFeatureLocalModelsKitAutoUpdate in its welcome.
+	localModelsKitAutoUpdate atomic.Bool
 	// localModelsEngineUpgrade holds whether the current Agent Service declared
 	// serviceFeatureLocalModelsEngineUpgrade in its welcome.
 	localModelsEngineUpgrade atomic.Bool
@@ -219,6 +231,7 @@ type Daemon struct {
 	// serviceFeatureLocalModelLoadingStatus in its welcome.
 	localModelLoadingStatus atomic.Bool
 	prestartRuntimeStages   atomic.Bool
+	activityProgress        atomic.Bool
 	// modelInvokeOutcomes holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeOutcomes in its welcome.
 	modelInvokeOutcomes atomic.Bool
@@ -281,22 +294,24 @@ type Daemon struct {
 	activeOperations  map[string]*activeOperation
 	// A yielded Operation whose native cleanup is unknown still occupies this
 	// Computer. Its Runtime refuses new work until the Daemon restarts.
-	uncleanOperations  []OperationIdentity
-	preparationMu      sync.Mutex
-	preparedOperations map[string]*preparedOperation
-	providerPrepareMu  sync.Mutex
-	providerPrepares   map[string]*providerPrepare
-	sessionCompactMu   sync.Mutex
-	sessionCompacts    map[string]*sessionCompact
-	takeParkedSession  func(runtimeType, contextKey string) parkedSession
-	modelInvoker       ModelInvoker
-	modelInvokeMu      sync.Mutex
-	modelInvokes       map[string]*modelInvoke
-	localModels        LocalModelLibrary
-	localModelsKit     LocalModelsKitUpdater
-	localSpeech        LocalSpeechLibrary
-	localTts           LocalTtsLibrary
-	modelSource        ModelSourceManager
+	uncleanOperations   []OperationIdentity
+	preparationMu       sync.Mutex
+	preparedOperations  map[string]*preparedOperation
+	providerPrepareMu   sync.Mutex
+	providerPrepares    map[string]*providerPrepare
+	sessionCompactMu    sync.Mutex
+	sessionCompacts     map[string]*sessionCompact
+	takeParkedSession   func(runtimeType, contextKey string) parkedSession
+	touchParkedResident func(runtimeType, contextKey string) bool
+	modelInvoker        ModelInvoker
+	modelInvokeMu       sync.Mutex
+	modelInvokes        map[string]*modelInvoke
+	localModels         LocalModelLibrary
+	piSessionCache      piSessionCache
+	localModelsKit      LocalModelsKitUpdater
+	localSpeech         LocalSpeechLibrary
+	localTts            LocalTtsLibrary
+	modelSource         ModelSourceManager
 	// dialNetwork opens and closes one connection for the reachability check
 	// after a failed model call; nil dials for real.
 	dialNetwork  func(ctx context.Context, network, address string) error
@@ -321,32 +336,53 @@ type Daemon struct {
 	ttsStreams       map[string]context.CancelFunc
 	// welcomeBootstrapMu serializes and cancels overlapping welcome capability
 	// refreshes so reconnects never launch a 3-way parallel Python startup burst.
-	welcomeBootstrapMu      sync.Mutex
-	welcomeBootstrapCancel  context.CancelFunc
-	welcomeRefreshStagger   time.Duration
-	operationWG             sync.WaitGroup
-	inputWG                 sync.WaitGroup
-	preparationWG           sync.WaitGroup
-	cleanupWG               sync.WaitGroup
-	draining                bool
-	closing                 bool
-	selfUpdate              SelfUpdater
-	retryDelay              func(int) time.Duration
-	stableConnection        time.Duration
-	now                     func() time.Time
-	displayName             string
-	runtimes                []string
-	runtimeDiagnostics      json.RawMessage
-	workspaceGrants         json.RawMessage
-	stateDirectory          string
-	runtimeHomeRoot         string
-	antigravityHome         string
-	runtimeObservations     []transport.RegistrationObservation
-	inventoryMu             sync.RWMutex
-	diagnosticsRevision     uint64
-	connectionMu            sync.Mutex
-	diagnosticsStream       transport.Stream
-	sentDiagnosticsRevision uint64
+	welcomeBootstrapMu     sync.Mutex
+	welcomeBootstrapCancel context.CancelFunc
+	welcomeRefreshStagger  time.Duration
+	operationWG            sync.WaitGroup
+	inputWG                sync.WaitGroup
+	preparationWG          sync.WaitGroup
+	roomWarmupWG           sync.WaitGroup
+	cleanupWG              sync.WaitGroup
+	warmupRoomPrefix       func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
+	probeRoomWarmupCaps    func(ctx context.Context, model string) localmodels.PolyStrataWarmupCapabilities
+	hostRAMBytesFn         func() uint64
+	roomWarmupDebounce     time.Duration
+	roomWarmupTimeout      time.Duration
+	// roomWarmupMu is strictly a leaf lock protecting Layer-2 Room prefix warm-up
+	// state; never acquire another lock while holding roomWarmupMu.
+	roomWarmupMu                sync.Mutex
+	roomWarmupClosed            bool
+	roomWarmupGen               uint64
+	roomWarmupCapGen            uint64
+	roomWarmupActive            roomWarmupSlot
+	roomContextRuntimeEpoch     uint64
+	roomComposeSeq              uint64
+	roomWarmupLatestSeq         uint64
+	roomContextRuntimes         map[string]roomContextRuntimeRecord
+	roomPrepareAgents           map[string]roomPrepareRecord
+	roomWarmupWarmed            map[string]roomWarmupWarmedEntry
+	roomWarmupCapCache          map[string]roomWarmupCapEntry
+	draining                    bool
+	closing                     bool
+	selfUpdate                  SelfUpdater
+	retryDelay                  func(int) time.Duration
+	stableConnection            time.Duration
+	now                         func() time.Time
+	displayName                 string
+	runtimes                    []string
+	runtimeDiagnostics          json.RawMessage
+	lastReadyAntigravityVersion string
+	workspaceGrants             json.RawMessage
+	stateDirectory              string
+	runtimeHomeRoot             string
+	antigravityHome             string
+	runtimeObservations         []transport.RegistrationObservation
+	inventoryMu                 sync.RWMutex
+	diagnosticsRevision         uint64
+	connectionMu                sync.Mutex
+	diagnosticsStream           transport.Stream
+	sentDiagnosticsRevision     uint64
 	// localModelsStream is the live connection when its Agent Service
 	// accepts runner.local_models; nil otherwise.
 	localModelsStream transport.Stream
@@ -379,7 +415,7 @@ type Daemon struct {
 type activeOperation struct {
 	identity          OperationIdentity
 	ctx               context.Context
-	cancel            context.CancelFunc
+	cancel            context.CancelCauseFunc
 	execution         *provider.Execution
 	reason            string
 	mcpProxies        *mcpproxy.Set
@@ -430,6 +466,7 @@ func New(options Options) (*Daemon, error) {
 		providerPrepares:         make(map[string]*providerPrepare),
 		sessionCompacts:          make(map[string]*sessionCompact),
 		takeParkedSession:        takeNativeParkedSession,
+		touchParkedResident:      native.TouchParkedResidentForContextRuntime,
 		modelInvoker:             options.ModelInvoker,
 		modelInvokes:             make(map[string]*modelInvoke),
 		localModels:              options.LocalModels,
@@ -441,6 +478,9 @@ func New(options Options) (*Daemon, error) {
 		legacyDownloadSourceFile: options.LegacyDownloadSourceFile,
 		downloadSourceEnv:        options.DownloadSourceEnv,
 		runtimeSetup:             options.RuntimeSetup,
+		warmupRoomPrefix:         options.WarmupRoomPrefix,
+		probeRoomWarmupCaps:      options.ProbeRoomWarmupCapabilities,
+		hostRAMBytesFn:           options.HostRAMBytes,
 		welcomeRefreshStagger:    defaultWelcomeRefreshStagger,
 		contextDispatchLimit:     defaultContextDispatchLimit,
 		retryDelay:               defaultRetryDelay(options.RetryDelay),
@@ -705,6 +745,7 @@ func (d *Daemon) Drain() {
 	d.draining = true
 	d.cancelPreparedOperations("")
 	d.cancelProviderPrepares(providerPrepareAll, "drain")
+	d.closeRoomPrefixWarmup()
 	d.cancelSessionCompacts(sessionCompactAll, "drain")
 	d.cancelModelInvokes("drain")
 	d.cancelAllTtsStreams()
@@ -713,7 +754,7 @@ func (d *Daemon) Drain() {
 		if active.reason == "" {
 			active.reason = "Local Computer Daemon is shutting down"
 		}
-		active.cancel()
+		active.cancel(nil)
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()
@@ -723,6 +764,7 @@ func (d *Daemon) WaitForOperations() {
 	// Workers may start Operations and preparations, so they finish first.
 	d.dispatcher.Load().waitWorkers()
 	d.preparationWG.Wait()
+	d.roomWarmupWG.Wait()
 	d.operationWG.Wait()
 	d.inputWG.Wait()
 	d.cleanupWG.Wait()
